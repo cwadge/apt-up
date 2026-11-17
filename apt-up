@@ -1,5 +1,9 @@
 #!/bin/bash
-# shellcheck disable=SC2086
+# apt-up - Comprehensive update script for Debian-based systems
+
+# Everything below needs bash. If launched as 'sh apt-up', re-exec under bash
+# before the parser reaches any bash-only syntax.
+[ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 
 ## VARIABLES ##
 # Configuration file path
@@ -19,11 +23,12 @@ FIRMWARE_GIT_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux
 
 # Feature toggles
 # ENABLE_FIRMWARE_UPDATE accepts three values:
-#   kernel - update firmware only when this run also installed a kernel (default)
+#   kernel - update firmware when a kernel was installed since the last firmware
+#            sync, whether by apt-up or anything else (default)
 #   true   - always update firmware
 #   false  - never update firmware
-# 'kernel' batches both reboot-requiring changes into the same run: a new kernel
-# sets a new boot target anyway, so the firmware it will load is refreshed with it.
+# 'kernel' batches both reboot-requiring changes together: a new kernel sets a
+# new boot target anyway, so the firmware it will load is refreshed with it.
 ENABLE_FIRMWARE_UPDATE=kernel
 ENABLE_SYSTEM_UPDATE=true
 ENABLE_DIST_UPGRADE=false
@@ -44,12 +49,23 @@ IONICE_CLASS=2
 IONICE_LEVEL=7
 
 # Hooks directory
-# NOTE: Errors executing scripts with 'critical' in the title are treated as fatal
+# NOTE: A non-zero exit from a hook named NN-critical-* (e.g. 00-critical-check)
+# is treated as fatal.
 HOOKS_DIR="/etc/apt-up.d"
 
 # Logging
 LOG_FILE="/var/log/apt-up.log"
 ENABLE_LOGGING=false
+
+## INTERNAL PATHS ##
+FIRMWARE_CACHE_DIR="/var/cache/linux-firmware"    # shallow git checkout
+FIRMWARE_ROOT="/lib/firmware"                     # owned by dpkg; never written to
+FIRMWARE_DEST="/lib/firmware/updates"             # searched before FIRMWARE_ROOT by the
+                                                  # kernel, initramfs-tools and dracut
+STATE_DIR="/var/lib/apt-up"
+FIRMWARE_STAMP="$STATE_DIR/firmware.installed"    # git hash of the tree in FIRMWARE_DEST
+KERNEL_BASELINE_FILE="$STATE_DIR/kernels.synced"  # kernel packages at last firmware sync
+LOCK_FILE="/run/apt-up.lock"
 
 ## BINARIES ##
 # Leave blank for auto-detection:
@@ -60,97 +76,85 @@ APTGETBIN=""
 APTITUDEBIN=""
 FLATPAKBIN=""
 GITBIN=""
+UPDATEINITRAMFSBIN=""
+DRACUTBIN=""
+
+## RUNTIME STATE ##
+ACTION="update"           # update | install | reset-config | purge-firmware
+FIRMWARE_CLI_SKIP=false   # --no-firmware given (suppresses the stale-tree warning)
+declare -A CLI_SET=()     # CLI overrides, applied after the config file is loaded
+APT_UNATTENDED=()         # extra apt/aptitude args for non-interactive runs
+CURRENT_STEP="starting up"
+FW_STAGE=""               # in-progress firmware staging dir, removed on exit
+FW_CLONE_TMP=""           # in-progress git clone, removed on exit
+FIRMWARE_LEGACY=false     # set by Firmware_Section before anything is cloned
 
 ## FUNCTIONS ##
-export black='\033[0m'
-export boldblack='\033[1;0m'
-export red='\033[31m'
-export boldred='\033[1;31m'
-export green='\033[32m'
-export boldgreen='\033[1;32m'
-export yellow='\033[33m'
-export boldyellow='\033[1;33m'
-export blue='\033[34m'
-export boldblue='\033[1;34m'
-export magenta='\033[35m'
-export boldmagenta='\033[1;35m'
-export cyan='\033[36m'
-export boldcyan='\033[1;36m'
-export white='\033[37m'
-export boldwhite='\033[1;37m'
+Init_Colors ()
+{
+	local name
+	local -A codes=(
+		[black]='\033[0m'       [boldblack]='\033[1;0m'
+		[red]='\033[31m'        [boldred]='\033[1;31m'
+		[green]='\033[32m'      [boldgreen]='\033[1;32m'
+		[yellow]='\033[33m'     [boldyellow]='\033[1;33m'
+		[blue]='\033[34m'       [boldblue]='\033[1;34m'
+		[magenta]='\033[35m'    [boldmagenta]='\033[1;35m'
+		[cyan]='\033[36m'       [boldcyan]='\033[1;36m'
+		[white]='\033[37m'      [boldwhite]='\033[1;37m'
+	)
+	# No colour codes when stdout isn't a terminal (cron mail, logs, pipes).
+	# The variables stay exported either way so hooks can use them.
+	for name in "${!codes[@]}"; do
+		if [ -t 1 ]; then
+			printf -v "$name" '%s' "${codes[$name]}"
+		else
+			printf -v "$name" '%s' ""
+		fi
+		export "${name?}"
+	done
+}
 
 cecho ()
 {
-	local default_msg=" "
-	message=${1:-$default_msg}
-	color=${2:-black}
-	case $color in
-		black) printf '%b' "$black" ;;
-		boldblack) printf '%b' "$boldblack" ;;
-		red) printf '%b' "$red" ;;
-		boldred) printf '%b' "$boldred" ;;
-		green) printf '%b' "$green" ;;
-		boldgreen) printf '%b' "$boldgreen" ;;
-		yellow) printf '%b' "$yellow" ;;
-		boldyellow) printf '%b' "$boldyellow" ;;
-		blue) printf '%b' "$blue" ;;
-		boldblue) printf '%b' "$boldblue" ;;
-		magenta) printf '%b' "$magenta" ;;
-		boldmagenta) printf '%b' "$boldmagenta" ;;
-		cyan) printf '%b' "$cyan" ;;
-		boldcyan) printf '%b' "$boldcyan" ;;
-		white) printf '%b' "$white" ;;
-		boldwhite) printf '%b' "$boldwhite" ;;
-	esac
-	printf "%s\n" "$message"
-	tput sgr0
-	printf '%b' "$black"
+	local message="${1:- }"
+	local color="${2:-black}"
+	printf '%b%s%b\n' "${!color:-}" "$message" "${black:-}"
 	if [ "$ENABLE_LOGGING" = "true" ]; then
-		echo "[$(date '+%Y-%m-%d %H:%M:%S')] $message" >> "$LOG_FILE"
+		printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$LOG_FILE" 2>/dev/null || true
 	fi
-	return
 }
 
-Print_Header() {
+Print_Header ()
+{
 	local message="$1"
 	local color="${2:-boldblue}"
-	local total_width=66  # Total width of the box with border characters
 	local content_width=64  # Width between the ║ characters
+	local padding_total=$(( content_width - ${#message} ))
+	if [ "$padding_total" -lt 0 ]; then padding_total=0; fi
+	local padding_left=$(( padding_total / 2 ))
+	local padding_right=$(( padding_total - padding_left ))
 
-	local msg_len=${#message}
-	local padding_total=$((content_width - msg_len))
-	local padding_left=$((padding_total / 2))
-	local padding_right=$((padding_total - padding_left))
-
-	case $color in
-		black) printf '%b' "$black" ;;
-		boldblack) printf '%b' "$boldblack" ;;
-		red) printf '%b' "$red" ;;
-		boldred) printf '%b' "$boldred" ;;
-		green) printf '%b' "$green" ;;
-		boldgreen) printf '%b' "$boldgreen" ;;
-		yellow) printf '%b' "$yellow" ;;
-		boldyellow) printf '%b' "$boldyellow" ;;
-		blue) printf '%b' "$blue" ;;
-		boldblue) printf '%b' "$boldblue" ;;
-		magenta) printf '%b' "$magenta" ;;
-		boldmagenta) printf '%b' "$boldmagenta" ;;
-		cyan) printf '%b' "$cyan" ;;
-		boldcyan) printf '%b' "$boldcyan" ;;
-		white) printf '%b' "$white" ;;
-		boldwhite) printf '%b' "$boldwhite" ;;
-	esac
-
+	printf '%b' "${!color:-}"
 	printf "╔════════════════════════════════════════════════════════════════╗\n"
-	printf "║%*s%s%*s║\n" $padding_left "" "$message" $padding_right ""
+	printf "║%*s%s%*s║\n" "$padding_left" "" "$message" "$padding_right" ""
 	printf "╚════════════════════════════════════════════════════════════════╝\n"
-
-	tput sgr0
-	printf '%b' "$black"
+	printf '%b' "${black:-}"
 }
 
 Error_Handler ()
 {
+	# Inside a subshell (command substitution, process substitution, ( ... )):
+	# exit quietly and let the parent shell report the failure exactly once.
+	if [ "$BASHPID" != "$$" ]; then
+		exit 1
+	fi
+	trap - ERR
+	# Re-entrancy guard: a failing critical fail.d hook lands back here.
+	if [ -n "${IN_ERROR_HANDLER:-}" ]; then
+		exit 1
+	fi
+	IN_ERROR_HANDLER=1
 	cecho "[FATAL] Script aborted while $CURRENT_STEP." boldred
 	echo
 	if [ "$ENABLE_HOOKS" = "true" ]; then
@@ -170,27 +174,31 @@ Warn_Handler ()
 	cecho "[INFO] Continuing anyway..." cyan
 }
 
+Cleanup_On_Exit ()
+{
+	if [ -n "$FW_STAGE" ] && [ -d "$FW_STAGE" ]; then
+		rm -rf "$FW_STAGE"
+	fi
+	if [ -n "$FW_CLONE_TMP" ] && [ -d "$FW_CLONE_TMP" ]; then
+		rm -rf "$FW_CLONE_TMP"
+	fi
+}
+
 Set_BASH_Options ()
 {
-	CURRENT_STEP="setting BASH options"
-	if [ -z "$BASH_VERSION" ]; then
-		echo
-		cecho "[WARNING] This script wasn't run in BASH (are you launching it with 'sh'?)" boldyellow
-		cecho "          It may function, but certain error handling won't be as robust." boldyellow
-		echo
-		if [ "$INTERACTIVE" = "true" ]; then
-			read -r -p "==> Continue anyway? [N/y] " REPLY
-			case "$REPLY" in
-				( [yY]|[yY][eE][sS] ) echo "" ;;
-				*) echo ; Error_Handler ;;
-			esac
-		else
-			cecho "[INFO] Running in non-interactive mode, continuing despite non-BASH shell." cyan
-		fi
-	else
-		set -o pipefail
-		trap 'Error_Handler' ERR
-	fi
+	# errtrace (-E) makes the ERR trap fire inside functions and subshells too;
+	# without it, failures inside any function were silently ignored.
+	set -E -o pipefail
+	trap 'Error_Handler' ERR
+	trap 'Cleanup_On_Exit' EXIT
+	umask 022
+}
+
+# Prompt helper: read a reply, treating EOF as an empty answer.
+Ask ()
+{
+	REPLY=""
+	read -r -p "$1" REPLY || REPLY=""
 }
 
 Show_Help() {
@@ -210,52 +218,94 @@ Options:
   --no-hooks           Skip running hook scripts
   --interactive        Run the script in interactive mode
   --update-firmware    Always update system firmware
-  --firmware-on-kernel Update firmware only if a kernel was installed (default)
+  --firmware-on-kernel Update firmware when a kernel was installed since the
+                       last firmware sync (default)
   --update-system      Update system packages
   --dist-upgrade       Perform distribution upgrade (uses apt instead of aptitude)
   --update-flatpak     Perform Flatpak updates
   --kernel-cleanup     Remove old kernels and headers
-  --cache-clean        Clean all apt package caches
+  --cache-clean        Clean the apt package cache
   --run-hooks          Run scripts in hook directories
   --dry-run            Show what would be done without making changes
   --dry-run-hooks      Run hook scripts in dry-run mode (default; IS_DRY_RUN=true is exported)
   --no-dry-run-hooks   List hooks in dry-run mode but do not execute them
-  --install            Create configuration files and hook directories
   --help               Display this help message
 
-For more information, see the configuration file at /etc/apt-up.conf
+Maintenance actions (run instead of an update):
+  --install            Create the config file, hook directories and sample hook
+                       where missing. Never overwrites anything that exists.
+  --reset-config       Restore $CONFIG_FILE to defaults. The current file is
+                       backed up alongside it first; hooks are not touched.
+  --purge-firmware     Remove the git firmware tree from $FIRMWARE_DEST and
+                       fall back to distro-packaged firmware.
+
+For more information, see the configuration file at $CONFIG_FILE
 EOF
+}
+
+Set_Action() {
+	if [ "$ACTION" != "update" ] && [ "$ACTION" != "$1" ]; then
+		cecho "[FATAL] --$ACTION and --$1 cannot be combined." red
+		exit 1
+	fi
+	ACTION="$1"
 }
 
 Parse_Arguments() {
 	CURRENT_STEP="parsing command line arguments"
+	local arg
 	for arg in "$@"; do
 		case "$arg" in
-			"--no-interactive") INTERACTIVE=false ;;
-			"--no-firmware") ENABLE_FIRMWARE_UPDATE=false ;;
-			"--no-update-system") ENABLE_SYSTEM_UPDATE=false ;;
-			"--no-dist-upgrade") ENABLE_DIST_UPGRADE=false ;;
-			"--no-flatpak") ENABLE_FLATPAK_UPDATE=false ;;
-			"--no-kernel-cleanup") ENABLE_KERNEL_CLEANUP=false ;;
-			"--no-cache-clean") ENABLE_CACHE_CLEAN=false ;;
-			"--no-hooks") ENABLE_HOOKS=false ;;
-			"--interactive") INTERACTIVE=true ;;
-			"--update-firmware") ENABLE_FIRMWARE_UPDATE=true ;;
-			"--firmware-on-kernel") ENABLE_FIRMWARE_UPDATE=kernel ;;
-			"--update-system") ENABLE_SYSTEM_UPDATE=true ;;
-			"--dist-upgrade") ENABLE_DIST_UPGRADE=true ;;
-			"--update-flatpak") ENABLE_FLATPAK_UPDATE=true ;;
-			"--kernel-cleanup") ENABLE_KERNEL_CLEANUP=true ;;
-			"--cache-clean") ENABLE_CACHE_CLEAN=true ;;
-			"--run-hooks") ENABLE_HOOKS=true ;;
-			"--dry-run") DRY_RUN=true ;;
-			"--dry-run-hooks") DRY_RUN_HOOKS=true ;;
-			"--no-dry-run-hooks") DRY_RUN_HOOKS=false ;;
-			"--install") Create_Config; Create_Hook_Dirs; exit 0 ;;
+			"--no-interactive") CLI_SET[INTERACTIVE]=false ;;
+			"--no-firmware") CLI_SET[ENABLE_FIRMWARE_UPDATE]=false; FIRMWARE_CLI_SKIP=true ;;
+			"--no-update-system") CLI_SET[ENABLE_SYSTEM_UPDATE]=false ;;
+			"--no-dist-upgrade") CLI_SET[ENABLE_DIST_UPGRADE]=false ;;
+			"--no-flatpak") CLI_SET[ENABLE_FLATPAK_UPDATE]=false ;;
+			"--no-kernel-cleanup") CLI_SET[ENABLE_KERNEL_CLEANUP]=false ;;
+			"--no-cache-clean") CLI_SET[ENABLE_CACHE_CLEAN]=false ;;
+			"--no-hooks") CLI_SET[ENABLE_HOOKS]=false ;;
+			"--interactive") CLI_SET[INTERACTIVE]=true ;;
+			"--update-firmware") CLI_SET[ENABLE_FIRMWARE_UPDATE]=true; FIRMWARE_CLI_SKIP=false ;;
+			"--firmware-on-kernel") CLI_SET[ENABLE_FIRMWARE_UPDATE]=kernel; FIRMWARE_CLI_SKIP=false ;;
+			"--update-system") CLI_SET[ENABLE_SYSTEM_UPDATE]=true ;;
+			"--dist-upgrade") CLI_SET[ENABLE_DIST_UPGRADE]=true ;;
+			"--update-flatpak") CLI_SET[ENABLE_FLATPAK_UPDATE]=true ;;
+			"--kernel-cleanup") CLI_SET[ENABLE_KERNEL_CLEANUP]=true ;;
+			"--cache-clean") CLI_SET[ENABLE_CACHE_CLEAN]=true ;;
+			"--run-hooks") CLI_SET[ENABLE_HOOKS]=true ;;
+			"--dry-run") CLI_SET[DRY_RUN]=true ;;
+			"--dry-run-hooks") CLI_SET[DRY_RUN_HOOKS]=true ;;
+			"--no-dry-run-hooks") CLI_SET[DRY_RUN_HOOKS]=false ;;
+			"--install") Set_Action install ;;
+			"--reset-config") Set_Action reset-config ;;
+			"--purge-firmware") Set_Action purge-firmware ;;
 			"--help") Show_Help; exit 0 ;;
 			*) cecho "[FATAL] Unknown argument: $arg" red ; Show_Help ; exit 1 ;;
 		esac
 	done
+}
+
+Apply_CLI_Overrides() {
+	local key
+	for key in "${!CLI_SET[@]}"; do
+		printf -v "$key" '%s' "${CLI_SET[$key]}"
+	done
+}
+
+Require_Root() {
+	if [ "$EUID" -ne 0 ]; then
+		cecho "[FATAL] apt-up must be run as root." red
+		exit 1
+	fi
+}
+
+Acquire_Lock() {
+	CURRENT_STEP="acquiring the run lock"
+	exec 9>"$LOCK_FILE"
+	if ! flock -n 9; then
+		cecho "[FATAL] Another apt-up run is in progress (lock: $LOCK_FILE)." red
+		exit 1
+	fi
 }
 
 Load_Config() {
@@ -263,15 +313,28 @@ Load_Config() {
 	if [ -f "$CONFIG_FILE" ]; then
 		cecho "[INFO] Loading configuration from $CONFIG_FILE" cyan
 		# shellcheck disable=SC1090
-		source "$CONFIG_FILE"
+		source "$CONFIG_FILE" || {
+			cecho "[ERROR] $CONFIG_FILE could not be loaded. Fix it, or restore defaults with --reset-config." red
+			Error_Handler
+		}
 	else
 		cecho "[INFO] No configuration file found at $CONFIG_FILE, using defaults" cyan
 	fi
 }
 
-Create_Config() {
-	CURRENT_STEP="creating configuration file"
-	cat > "/etc/apt-up.conf" << 'EOT'
+Validate_Config() {
+	CURRENT_STEP="validating configuration"
+	case "$ENABLE_FIRMWARE_UPDATE" in
+		true|false|kernel) ;;
+		*)
+			cecho "[ERROR] ENABLE_FIRMWARE_UPDATE must be 'kernel', 'true' or 'false' (got '$ENABLE_FIRMWARE_UPDATE')." red
+			Error_Handler
+			;;
+	esac
+}
+
+Default_Config_Text() {
+	cat << 'EOT'
 ## VARIABLES ##
 # Variables to export during the update run (space-separated list). These are
 # exported into the environment before any package operations, so anything that
@@ -300,15 +363,25 @@ FIRMWARE_GIT_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux
 
 # Enable or disable specific features
 # ENABLE_FIRMWARE_UPDATE accepts three values:
-#   kernel - update firmware only when this run also installed a kernel (default)
+#   kernel - update firmware when a kernel was installed since the last firmware
+#            sync, whether by apt-up or anything else (default)
 #   true   - always update firmware
 #   false  - never update firmware
-# 'kernel' batches both reboot-requiring changes into the same run: a new kernel
-# sets a new boot target anyway, so the firmware it will load is refreshed with it.
+# 'kernel' batches both reboot-requiring changes together: a new kernel sets a
+# new boot target anyway, so the firmware it will load is refreshed with it.
+#
+# Firmware from git is installed into /lib/firmware/updates, which the kernel,
+# initramfs-tools and dracut all search before /lib/firmware. Distro firmware
+# packages therefore can't overwrite it, and /lib/firmware stays dpkg's. apt-up
+# replaces /lib/firmware/updates wholesale on every sync, so don't keep local
+# overrides there.
+# NOTE: setting this to false leaves the last synced tree in place, where it
+# keeps overriding newer distro firmware. Run 'apt-up --purge-firmware' to
+# remove it.
 ENABLE_FIRMWARE_UPDATE=kernel
 ENABLE_SYSTEM_UPDATE=true
 # ENABLE_DIST_UPGRADE=true   # WARNING: Only enable when performing major version upgrades
-			     # Ensure /etc/apt/sources.list points to new release first
+			     # Point your apt sources at the new release first
 			     # Uses 'apt full-upgrade' instead of 'aptitude full-upgrade'
 ENABLE_FLATPAK_UPDATE=true
 ENABLE_KERNEL_CLEANUP=true
@@ -319,7 +392,9 @@ ENABLE_HOOKS=true
 DRY_RUN_HOOKS=true
 
 # Set to false to suppress all interactive prompts; useful for cron/unattended runs.
-# The --no-interactive CLI flag overrides this setting.
+# Unattended runs keep existing config files on conffile conflicts
+# (--force-confdef --force-confold). The --no-interactive CLI flag overrides
+# this setting.
 # INTERACTIVE=false
 
 # Logging settings
@@ -332,25 +407,28 @@ USE_IONICE=true
 IONICE_CLASS=2
 IONICE_LEVEL=7
 EOT
-cecho "[INFO] initial configuration created at /etc/apt-up.conf" cyan
 }
 
-Create_Hook_Dirs() {
-	CURRENT_STEP="creating hook directories"
-	mkdir -p "${HOOKS_DIR}/pre.d" "${HOOKS_DIR}/post.d" "${HOOKS_DIR}/fail.d" || Error_Handler
-	cecho "[INFO] Created hook directories at ${HOOKS_DIR}" cyan
-	CURRENT_STEP="setting hook directory permissions"
-	chmod 755 "${HOOKS_DIR}" "${HOOKS_DIR}/pre.d" "${HOOKS_DIR}/post.d" "${HOOKS_DIR}/fail.d" || Error_Handler
-	# Create a sample hook
-	CURRENT_STEP="populating sample hook"
-	cat > "${HOOKS_DIR}/pre.d/00-example" << 'EOT' || Error_Handler
+Write_Default_Config() {
+	CURRENT_STEP="writing default configuration"
+	local tmp
+	tmp=$(mktemp "${CONFIG_FILE}.XXXXXX")
+	Default_Config_Text > "$tmp"
+	chmod 644 "$tmp"
+	mv -f "$tmp" "$CONFIG_FILE"
+}
+
+Sample_Hook_Text() {
+	cat << 'EOT'
 #!/bin/bash
 # Example pre-update hook for apt-up
 #
 # Hook naming:
 #   Hooks run in lexical order. Prefix with NN- to control sequence.
-#   Hooks with 'critical' in the name (e.g. 00-critical-check) will
-#   abort the entire apt-up run if they exit non-zero.
+#   Hooks named NN-critical-* (e.g. 00-critical-check) abort the entire
+#   apt-up run if they exit non-zero.
+#
+# Hooks run with stdin redirected from /dev/null.
 #
 # Dry-run awareness:
 #   apt-up exports IS_DRY_RUN=true when run with --dry-run.
@@ -364,9 +442,79 @@ fi
 # Your pre-update actions go here.
 exit 0
 EOT
-CURRENT_STEP="setting permissions on sample hook"
-chmod 755 "${HOOKS_DIR}/pre.d/00-example" || Error_Handler
-cecho "[INFO] Sample hook created at ${HOOKS_DIR}/pre.d/00-example" cyan
+}
+
+# --install: create whatever is missing, never touch what exists.
+Install_Skeleton() {
+	CURRENT_STEP="installing apt-up skeleton"
+	local dir sample="${HOOKS_DIR}/pre.d/00-example" create_sample=false
+
+	if [ -e "$CONFIG_FILE" ]; then
+		cecho "[INFO] $CONFIG_FILE already exists, leaving it untouched (--reset-config restores defaults)." cyan
+	elif [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] Would create $CONFIG_FILE" cyan
+	else
+		Write_Default_Config
+		cecho "[INFO] Created $CONFIG_FILE" cyan
+	fi
+
+	# Only seed the sample hook into a pre.d we create; if pre.d already exists,
+	# a missing sample was most likely deleted on purpose.
+	if [ ! -d "${HOOKS_DIR}/pre.d" ]; then
+		create_sample=true
+	fi
+	for dir in "$HOOKS_DIR" "${HOOKS_DIR}/pre.d" "${HOOKS_DIR}/post.d" "${HOOKS_DIR}/fail.d"; do
+		if [ -d "$dir" ]; then
+			continue
+		fi
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would create $dir" cyan
+		else
+			mkdir -p "$dir"
+			chmod 755 "$dir"
+			cecho "[INFO] Created $dir" cyan
+		fi
+	done
+	if [ "$create_sample" = "true" ] && [ ! -e "$sample" ]; then
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would create sample hook $sample" cyan
+		else
+			Sample_Hook_Text > "$sample"
+			chmod 755 "$sample"
+			cecho "[INFO] Sample hook created at $sample" cyan
+		fi
+	fi
+	if [ ! -d "$STATE_DIR" ] && [ "$DRY_RUN" != "true" ]; then
+		mkdir -p "$STATE_DIR"
+	fi
+	cecho "[INFO] Install complete." cyan
+}
+
+# --reset-config: back up the current config, then write defaults.
+Reset_Config() {
+	CURRENT_STEP="resetting configuration to defaults"
+	local backup
+	if [ "$INTERACTIVE" = "true" ] && [ "$DRY_RUN" != "true" ]; then
+		Ask "==> Replace $CONFIG_FILE with the defaults? [y/N] "
+		case "$REPLY" in
+			[yY]|[yY][eE][sS]) ;;
+			*) cecho "[INFO] Reset cancelled." cyan; return 0 ;;
+		esac
+	fi
+	backup="${CONFIG_FILE}.bak.$(date '+%Y%m%d-%H%M%S')"
+	if [ "$DRY_RUN" = "true" ]; then
+		if [ -e "$CONFIG_FILE" ]; then
+			cecho "[DRY-RUN] Would back up $CONFIG_FILE to $backup" cyan
+		fi
+		cecho "[DRY-RUN] Would write default configuration to $CONFIG_FILE" cyan
+		return 0
+	fi
+	if [ -e "$CONFIG_FILE" ]; then
+		cp -p "$CONFIG_FILE" "$backup"
+		cecho "[INFO] Previous configuration saved to $backup" cyan
+	fi
+	Write_Default_Config
+	cecho "[INFO] $CONFIG_FILE reset to defaults. Hook scripts were not touched." cyan
 }
 
 Apply_Resource_Limits() {
@@ -386,60 +534,60 @@ Apply_Resource_Limits() {
 }
 
 Run_Hooks() {
-	CURRENT_STEP="running user-defined hooks"
-	local hook_type="$1"
+	local hook_type="$1" hooks_path hook hook_name hook_status
 	if [ "$ENABLE_HOOKS" != "true" ]; then
 		return 0
 	fi
-	local hooks_path="${HOOKS_DIR}/${hook_type}.d"
+	hooks_path="${HOOKS_DIR}/${hook_type}.d"
 	if [ ! -d "$hooks_path" ]; then
 		return 0
 	fi
+	CURRENT_STEP="running $hook_type hooks"
 	cecho "[INFO] Running $hook_type hooks" cyan
 
-	# In dry-run mode with hook execution disabled: list hooks without running them
-	if [ "$DRY_RUN" = "true" ] && [ "${DRY_RUN_HOOKS:-true}" = "false" ]; then
-		find "$hooks_path" -type f -executable | sort | while read -r hook; do
-		hook_name=$(basename "$hook")
-		cecho "[DRY-RUN] Would run hook: $hook_name" cyan
-	done
-	return 0
-	fi
-
-	# Execute hooks; in dry-run mode warn if a hook does not check IS_DRY_RUN
-	find "$hooks_path" -type f -executable | sort | while read -r hook; do
-	hook_name=$(basename "$hook")
-	if [ "$DRY_RUN" = "true" ] && ! grep -q "IS_DRY_RUN" "$hook" 2>/dev/null; then
-		cecho "[WARNING] Hook '$hook_name' does not check IS_DRY_RUN and may make unintended changes" boldyellow
-	fi
-	cecho "[INFO] Running hook: $hook_name" cyan
-	"$hook"
-	hook_status=$?  # Capture the hook's exit code immediately
-	if [ "$hook_status" -ne 0 ]; then
-		Warn_Handler
-		if [[ "$hook_name" =~ ^[0-9][0-9]-critical- ]]; then
-			cecho "[ERROR] Critical hook $hook_name failed with exit code $hook_status, aborting." red
-			Error_Handler
+	# Process substitution keeps the loop in the main shell, so Error_Handler
+	# runs once and actually stops the script.
+	while IFS= read -r -d '' hook; do
+		hook_name="${hook##*/}"
+		if [ "$DRY_RUN" = "true" ] && [ "${DRY_RUN_HOOKS:-true}" = "false" ]; then
+			cecho "[DRY-RUN] Would run hook: $hook_name" cyan
+			continue
 		fi
-	fi
-done
+		if [ "$DRY_RUN" = "true" ] && ! grep -q "IS_DRY_RUN" "$hook" 2>/dev/null; then
+			cecho "[WARNING] Hook '$hook_name' does not check IS_DRY_RUN and may make unintended changes" boldyellow
+		fi
+		cecho "[INFO] Running hook: $hook_name" cyan
+		hook_status=0
+		# stdin from /dev/null: a hook that reads stdin must not eat the hook list.
+		# fd 9 (the run lock) is closed so a daemon spawned by a hook can't hold it.
+		"$hook" </dev/null 9>&- || hook_status=$?
+		if [ "$hook_status" -ne 0 ]; then
+			if [[ "$hook_name" =~ ^[0-9][0-9]-critical- ]]; then
+				CURRENT_STEP="running critical $hook_type hook $hook_name"
+				cecho "[ERROR] Critical hook $hook_name failed with exit code $hook_status, aborting." red
+				Error_Handler
+			fi
+			cecho "[WARNING] Hook $hook_name exited with status $hook_status, continuing." boldyellow
+		fi
+	done < <(find "$hooks_path" -mindepth 1 -maxdepth 1 -type f -executable -print0 2>/dev/null | LC_ALL=C sort -z || true)
 }
 
 Initialize_Logging() {
 	if [ "$ENABLE_LOGGING" = "true" ]; then
 		CURRENT_STEP="initializing logging"
-		LOG_DIR=$(dirname "$LOG_FILE")
-		if [ ! -d "$LOG_DIR" ]; then
-			mkdir -p "$LOG_DIR" || {
-				cecho "[WARNING] Could not create log directory $LOG_DIR, disabling logging" boldyellow
-							ENABLE_LOGGING=false
-							return
-						}
+		local log_dir
+		log_dir=$(dirname "$LOG_FILE")
+		if [ ! -d "$log_dir" ]; then
+			mkdir -p "$log_dir" 2>/dev/null || {
+				cecho "[WARNING] Could not create log directory $log_dir, disabling logging" boldyellow
+				ENABLE_LOGGING=false
+				return 0
+			}
 		fi
-		if [ ! -w "$LOG_DIR" ] || { [ -f "$LOG_FILE" ] && [ ! -w "$LOG_FILE" ]; }; then
+		if [ ! -w "$log_dir" ] || { [ -f "$LOG_FILE" ] && [ ! -w "$LOG_FILE" ]; }; then
 			cecho "[WARNING] No write permission for $LOG_FILE, disabling logging" boldyellow
 			ENABLE_LOGGING=false
-			return
+			return 0
 		fi
 		echo "==== apt-up run started at $(date) ====" >> "$LOG_FILE"
 	fi
@@ -449,614 +597,711 @@ Detect_Bin_Paths ()
 {
 	CURRENT_STEP="detecting binary paths"
 	# Detect all binaries silently; Sanity_Check determines consequences of absence
-	# '|| true' prevents the ERR trap from firing when a binary isn't installed
-	if [ -z "$DPKGBIN" ];      then DPKGBIN="$(command -v dpkg       2>/dev/null || true)"; fi
-	if [ -z "$DPKGQUERYBIN" ]; then DPKGQUERYBIN="$(command -v dpkg-query 2>/dev/null || true)"; fi
-	if [ -z "$APTITUDEBIN" ];  then APTITUDEBIN="$(command -v aptitude  2>/dev/null || true)"; fi
-	if [ -z "$APTBIN" ];       then APTBIN="$(command -v apt       2>/dev/null || true)"; fi
-	if [ -z "$APTGETBIN" ];    then APTGETBIN="$(command -v apt-get   2>/dev/null || true)"; fi
-	if [ -z "$FLATPAKBIN" ];   then FLATPAKBIN="$(command -v flatpak   2>/dev/null || true)"; fi
-	if [ -z "$GITBIN" ];       then GITBIN="$(command -v git       2>/dev/null || true)"; fi
+	if [ -z "$DPKGBIN" ];            then DPKGBIN="$(command -v dpkg 2>/dev/null || true)"; fi
+	if [ -z "$DPKGQUERYBIN" ];       then DPKGQUERYBIN="$(command -v dpkg-query 2>/dev/null || true)"; fi
+	if [ -z "$APTITUDEBIN" ];        then APTITUDEBIN="$(command -v aptitude 2>/dev/null || true)"; fi
+	if [ -z "$APTBIN" ];             then APTBIN="$(command -v apt 2>/dev/null || true)"; fi
+	if [ -z "$APTGETBIN" ];          then APTGETBIN="$(command -v apt-get 2>/dev/null || true)"; fi
+	if [ -z "$FLATPAKBIN" ];         then FLATPAKBIN="$(command -v flatpak 2>/dev/null || true)"; fi
+	if [ -z "$GITBIN" ];             then GITBIN="$(command -v git 2>/dev/null || true)"; fi
+	if [ -z "$UPDATEINITRAMFSBIN" ]; then UPDATEINITRAMFSBIN="$(command -v update-initramfs 2>/dev/null || true)"; fi
+	if [ -z "$DRACUTBIN" ];          then DRACUTBIN="$(command -v dracut 2>/dev/null || true)"; fi
+}
+
+Setup_Unattended() {
+	# Unattended runs: no debconf prompts, and conffile conflicts keep the local
+	# file instead of dpkg hitting EOF at the prompt and failing the package.
+	if [ "$INTERACTIVE" = "false" ] || [ "$DRY_RUN" = "true" ]; then
+		export DEBIAN_FRONTEND=noninteractive
+		APT_UNATTENDED=(-y -o "Dpkg::Options::=--force-confdef" -o "Dpkg::Options::=--force-confold")
+	fi
+}
+
+Install_Package ()
+{
+	# Install_Package <pkg> : uses apt-get so it works before aptitude exists
+	"$APTGETBIN" update || Warn_Handler
+	"$APTGETBIN" "${APT_UNATTENDED[@]}" install "$1"
 }
 
 Sanity_Check ()
 {
 	CURRENT_STEP="performing sanity check"
-	WE_ARE_SANE=true
-	if [ ! -f "$DPKGBIN" ]; then
-		cecho "[ERROR] The dpkg binary ($DPKGBIN) doesn't seem to exist." red
-		echo "        Is this really a Debian-based system?"
-		WE_ARE_SANE=false
+	local sane=true
+	if [ ! -x "$DPKGBIN" ] || [ ! -x "$DPKGQUERYBIN" ]; then
+		cecho "[ERROR] dpkg/dpkg-query not found. Is this really a Debian-based system?" red
+		sane=false
 	fi
-	if [ ! -f "$APTGETBIN" ]; then
-		cecho "[ERROR] The apt-get binary ($APTGETBIN) doesn't seem to exist." red
-		echo "        Is this really a Debian-based system?"
-		WE_ARE_SANE=false
+	if [ ! -x "$APTGETBIN" ]; then
+		cecho "[ERROR] apt-get not found. Is this really a Debian-based system?" red
+		sane=false
 	fi
-	if [ ! -f "$APTBIN" ]; then
+	if [ "$sane" = "false" ]; then
+		Error_Handler
+	fi
+	if [ ! -x "$APTBIN" ]; then
+		if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
+			cecho "[ERROR] apt binary not found; distribution upgrades need it." red
+			Error_Handler
+		fi
 		cecho "[WARNING] apt binary not found; distribution upgrades will not be available." boldyellow
 	fi
-	if [ ! -f "$FLATPAKBIN" ] && [ "$ENABLE_FLATPAK_UPDATE" = "true" ]; then
+	if [ "$ENABLE_FLATPAK_UPDATE" = "true" ] && [ ! -x "$FLATPAKBIN" ]; then
 		cecho "[INFO] flatpak is not installed, skipping flatpak updates." cyan
 		ENABLE_FLATPAK_UPDATE=false
 	fi
-	if [ ! -f "$APTITUDEBIN" ]; then
-		cecho "[ERROR] The aptitude binary ($APTITUDEBIN) doesn't seem to exist." red
-		if [ "$INTERACTIVE" = "true" ]; then
-			echo "        Aptitude is required by this script. Install now? [N/y]"
-			read -r -p "==> " REPLY
+
+	if [ ! -x "$APTITUDEBIN" ]; then
+		cecho "[ERROR] The aptitude binary doesn't seem to exist." red
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "        Dry-run won't install it. Install aptitude, or run without --dry-run." red
+			Error_Handler
+		elif [ "$INTERACTIVE" = "true" ]; then
+			Ask "==> Aptitude is required by this script. Install now? [y/N] "
 			case "$REPLY" in
-				( [yY]|[yY][eE][sS] )
-					Install_Aptitude
-					APTITUDEBIN="$(which aptitude)"  # Update after install
-					if [ ! -f "$APTITUDEBIN" ]; then
-						cecho "[ERROR] Failed to locate aptitude binary after installation." red
-						Error_Handler
-					fi
-					;;
+				[yY]|[yY][eE][sS]) ;;
 				*) echo ; Error_Handler ;;
 			esac
 		else
 			cecho "[INFO] Non-interactive mode: Installing aptitude automatically." cyan
-			Install_Aptitude
-			APTITUDEBIN="$(which aptitude)"  # Update after install
-			if [ ! -f "$APTITUDEBIN" ]; then
-				cecho "[ERROR] Failed to locate aptitude binary after installation." red
-				Error_Handler
+		fi
+		CURRENT_STEP="installing aptitude"
+		Install_Package aptitude || Error_Handler
+		APTITUDEBIN="$(command -v aptitude 2>/dev/null || true)"
+		if [ ! -x "$APTITUDEBIN" ]; then
+			cecho "[ERROR] Failed to locate aptitude binary after installation." red
+			Error_Handler
+		fi
+		CURRENT_STEP="performing sanity check"
+	fi
+
+	if [ "$ENABLE_FIRMWARE_UPDATE" != "false" ]; then
+		if [ ! -x "$GITBIN" ]; then
+			if [ "$DRY_RUN" = "true" ]; then
+				cecho "[DRY-RUN] git is not installed; a real run would install it for firmware updates." cyan
+			else
+				local install_git=false
+				if [ "$INTERACTIVE" = "true" ]; then
+					Ask "==> Git is required for firmware updates. Install now? [y/N] "
+					case "$REPLY" in
+						[yY]|[yY][eE][sS]) install_git=true ;;
+					esac
+				else
+					cecho "[INFO] Non-interactive mode: Firmware updates are enabled, installing git automatically." cyan
+					install_git=true
+				fi
+				if [ "$install_git" = "true" ]; then
+					CURRENT_STEP="installing git"
+					Install_Package git || Warn_Handler
+					GITBIN="$(command -v git 2>/dev/null || true)"
+					CURRENT_STEP="performing sanity check"
+				fi
+				if [ ! -x "$GITBIN" ]; then
+					cecho "[WARNING] git is unavailable, disabling firmware updates for this run." boldyellow
+					ENABLE_FIRMWARE_UPDATE=false
+					FIRMWARE_CLI_SKIP=true
+				fi
 			fi
 		fi
-	fi
-	if [ "$ENABLE_FIRMWARE_UPDATE" != "false" ] && [ ! -f "$GITBIN" ]; then
-		cecho "[ERROR] The git binary ($GITBIN) doesn't seem to exist." red
-		if [ "$INTERACTIVE" = "true" ]; then
-			echo "        Git is required for firmware updates. Install now? [N/y]"
-			read -r -p "==> " REPLY
-			case "$REPLY" in
-				( [yY]|[yY][eE][sS] )
-					( $APTITUDEBIN update && $APTITUDEBIN -y install git ) || Warn_Handler
-					GITBIN="$(which git)"  # Update after install
-					if [ ! -f "$GITBIN" ]; then
-						cecho "[ERROR] Failed to locate git binary after installation." red
-						cecho "[WARNING] Disabling firmware updates due to missing git." boldyellow
-						ENABLE_FIRMWARE_UPDATE=false
-					fi
-					;;
-				*)
-					echo
-					cecho "[WARNING] Disabling firmware updates due to missing git." boldyellow
-					ENABLE_FIRMWARE_UPDATE=false
-					;;
-			esac
-		else
-			cecho "[INFO] Non-interactive mode: Firmware updates are enabled, installing git automatically." cyan
-			( $APTITUDEBIN update && $APTITUDEBIN -y install git ) || {
-				cecho "[WARNING] Failed to install git, disabling firmware updates." boldyellow
-							ENABLE_FIRMWARE_UPDATE=false
-						}
-						if [ "$ENABLE_FIRMWARE_UPDATE" != "false" ]; then
-							GITBIN="$(which git)"  # Update after install
-							if [ ! -f "$GITBIN" ]; then
-								cecho "[ERROR] Failed to locate git binary after installation." red
-								cecho "[WARNING] Disabling firmware updates due to missing git." boldyellow
-								ENABLE_FIRMWARE_UPDATE=false
-							fi
-						fi
+		if [ ! -x "$UPDATEINITRAMFSBIN" ] && [ ! -x "$DRACUTBIN" ]; then
+			cecho "[WARNING] Neither update-initramfs nor dracut found; firmware will be installed but initramfs images won't be regenerated." boldyellow
 		fi
 	fi
-	if [ "$WE_ARE_SANE" = "false" ]; then
-		Error_Handler
+}
+
+## KERNEL TRACKING ##
+# Installed kernel image packages, one "name version" per line. Version is
+# included because ABI-stable point releases upgrade in place with no package
+# name change (linux-image-6.1.0-18-amd64 going from 6.1.76-1 to 6.1.85-1), and
+# those still set a new boot target.
+Kernel_Package_State ()
+{
+	# shellcheck disable=SC2016
+	{ "$DPKGQUERYBIN" -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\n' 'linux-image-*' 2>/dev/null || true; } \
+		| awk -F'\t' '$1 ~ /^ii/ { print $2 " " $3 }' | LC_ALL=C sort
+}
+
+Save_Kernel_Baseline ()
+{
+	local tmp
+	mkdir -p "$STATE_DIR"
+	tmp=$(mktemp "${KERNEL_BASELINE_FILE}.XXXXXX")
+	printf '%s\n' "$1" > "$tmp"
+	mv -f "$tmp" "$KERNEL_BASELINE_FILE"
+}
+
+# The baseline is the kernel set as of the last successful firmware sync. On the
+# first run there is none, so the pre-run state is recorded instead (which still
+# lets this run's kernel installs count).
+Load_Kernel_Baseline ()
+{
+	CURRENT_STEP="recording installed kernel packages"
+	if [ -f "$KERNEL_BASELINE_FILE" ]; then
+		KERNEL_BASELINE="$(cat "$KERNEL_BASELINE_FILE")"
+	else
+		KERNEL_BASELINE="$(Kernel_Package_State)"
+		if [ "$DRY_RUN" != "true" ]; then
+			Save_Kernel_Baseline "$KERNEL_BASELINE"
+		fi
 	fi
 }
 
-Install_Aptitude ()
+# Kernel packages added (or upgraded in place) since the baseline. Removals
+# don't count, so kernel cleanup can run in any order relative to this check.
+New_Kernel_Packages ()
 {
-	CURRENT_STEP="installing aptitude"
-	$APTGETBIN update || Warn_Handler
-	$APTGETBIN -y install aptitude || Error_Handler
+	LC_ALL=C comm -13 <(printf '%s\n' "$KERNEL_BASELINE") <(Kernel_Package_State) | sed '/^$/d' || true
 }
 
-# Snapshot of installed kernel packages, used to detect whether a run installed
-# a kernel. Name AND version are captured because ABI-stable point releases
-# upgrade in place with no package name change (linux-image-6.1.0-18-amd64 going
-# from 6.1.76-1 to 6.1.85-1), and those still set a new boot target.
-Kernel_Package_State ()
+## FIRMWARE ##
+# initramfs-tools and dracut both search /lib/firmware/updates first. dracut
+# (Ubuntu's default since 25.10) has no update-initramfs, so call it directly.
+Regenerate_Initramfs ()
 {
-	$DPKGQUERYBIN -W -f='${Package} ${Version}\n' 'linux-image-*' 2>/dev/null | sort || true
+	if [ -x "$UPDATEINITRAMFSBIN" ]; then
+		cecho "[INFO] Updating initramfs..." cyan
+		"$UPDATEINITRAMFSBIN" -k all -u
+	elif [ -x "$DRACUTBIN" ]; then
+		cecho "[INFO] Regenerating initramfs images with dracut..." cyan
+		"$DRACUTBIN" --regenerate-all --force
+	else
+		cecho "[WARNING] No initramfs tool found; initramfs images were not regenerated." boldyellow
+	fi
+}
+
+Firmware_Is_Legacy ()
+{
+	# Git checkout exists but nothing has been installed into FIRMWARE_DEST yet:
+	# this machine was synced by an older apt-up that wrote into /lib/firmware.
+	# Only meaningful before this run clones anything; Firmware_Section caches
+	# the answer in FIRMWARE_LEGACY.
+	[ ! -f "$FIRMWARE_STAMP" ] && [ -d "$FIRMWARE_CACHE_DIR/.git" ]
+}
+
+Firmware_Repo_Update ()
+{
+	CURRENT_STEP="updating linux-firmware repository"
+	export GIT_TERMINAL_PROMPT=0
+	FIRMWARE_FETCH_OK=true
+
+	if [ -e "$FIRMWARE_CACHE_DIR" ] && ! "$GITBIN" -C "$FIRMWARE_CACHE_DIR" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+		cecho "[WARNING] $FIRMWARE_CACHE_DIR is not a usable git checkout, re-cloning." boldyellow
+		rm -rf "$FIRMWARE_CACHE_DIR"
+	fi
+
+	if [ ! -d "$FIRMWARE_CACHE_DIR" ]; then
+		cecho "[INFO] Cloning linux-firmware repository from $FIRMWARE_GIT_URL..." cyan
+		# Clone beside the final path, then rename: an interrupted clone never
+		# leaves a half-populated checkout behind.
+		FW_CLONE_TMP="${FIRMWARE_CACHE_DIR}.clone.$$"
+		rm -rf "$FW_CLONE_TMP"
+		"$GITBIN" clone --depth 1 --single-branch --branch main "$FIRMWARE_GIT_URL" "$FW_CLONE_TMP" || Error_Handler
+		mv -T "$FW_CLONE_TMP" "$FIRMWARE_CACHE_DIR"
+		FW_CLONE_TMP=""
+	else
+		cecho "[INFO] Checking for firmware updates..." cyan
+		local current_origin old_hash new_hash
+		# Reconcile origin URL in case FIRMWARE_GIT_URL was changed in the config
+		current_origin=$("$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote get-url origin 2>/dev/null || true)
+		if [ "$current_origin" != "$FIRMWARE_GIT_URL" ]; then
+			cecho "[INFO] Firmware source URL changed, updating origin to $FIRMWARE_GIT_URL..." cyan
+			"$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote set-url origin "$FIRMWARE_GIT_URL" 2>/dev/null \
+				|| "$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote add origin "$FIRMWARE_GIT_URL" || Warn_Handler
+		fi
+		if "$GITBIN" -C "$FIRMWARE_CACHE_DIR" fetch --depth 1 origin main; then
+			old_hash=$("$GITBIN" -C "$FIRMWARE_CACHE_DIR" rev-parse HEAD)
+			new_hash=$("$GITBIN" -C "$FIRMWARE_CACHE_DIR" rev-parse FETCH_HEAD)
+			if [ "$old_hash" != "$new_hash" ]; then
+				"$GITBIN" -C "$FIRMWARE_CACHE_DIR" reset -q --hard FETCH_HEAD
+				# Reflogs are disabled below, so superseded snapshots become
+				# unreachable and are pruned once auto-gc's thresholds are hit.
+				"$GITBIN" -C "$FIRMWARE_CACHE_DIR" -c gc.pruneExpire=now gc --auto --quiet || Warn_Handler
+			fi
+		else
+			cecho "[WARNING] Could not fetch from $FIRMWARE_GIT_URL; using the cached snapshot." boldyellow
+			FIRMWARE_FETCH_OK=false
+		fi
+	fi
+
+	# Shallow snapshots shouldn't accumulate in reflogs (they'd stay reachable
+	# for 90 days, and linux-firmware blobs are large).
+	"$GITBIN" -C "$FIRMWARE_CACHE_DIR" config core.logAllRefUpdates false
+	if [ "$FIRMWARE_LEGACY" = "true" ]; then
+		cecho "[INFO] One-time cleanup of accumulated firmware snapshots in $FIRMWARE_CACHE_DIR..." cyan
+		{ "$GITBIN" -C "$FIRMWARE_CACHE_DIR" reflog expire --expire=now --all \
+			&& "$GITBIN" -C "$FIRMWARE_CACHE_DIR" gc --prune=now --quiet; } || Warn_Handler
+	fi
+	FIRMWARE_REPO_HEAD=$("$GITBIN" -C "$FIRMWARE_CACHE_DIR" rev-parse HEAD)
+}
+
+# Packages that ship anything under /lib/firmware or /usr/lib/firmware.
+Firmware_Packages ()
+{
+	{ "$DPKGQUERYBIN" -S /lib/firmware /usr/lib/firmware 2>/dev/null || true; } \
+		| sed -n 's/: \/.*//p' | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' \
+		| LC_ALL=C sort -u
+}
+
+# One-time move away from the old layout, where git firmware was copied straight
+# into /lib/firmware over dpkg-owned files. Runs after the new tree is live.
+Firmware_Migrate_Legacy ()
+{
+	CURRENT_STEP="migrating from the legacy firmware layout"
+	local owned tree path removed=0
+	local -a fw_pkgs=()
+	cecho "[INFO] Migrating from the old layout (git firmware copied into $FIRMWARE_ROOT)..." cyan
+
+	mapfile -t fw_pkgs < <(Firmware_Packages)
+	owned=$(mktemp)
+	tree=$(mktemp)
+	if [ "${#fw_pkgs[@]}" -gt 0 ]; then
+		{ "$DPKGQUERYBIN" -L "${fw_pkgs[@]}" 2>/dev/null || true; } \
+			| sed -En "s#^(/usr)?/lib/firmware/#${FIRMWARE_ROOT}/#p" | LC_ALL=C sort -u > "$owned"
+	fi
+	find "$FIRMWARE_DEST" -mindepth 1 \( -type f -o -type l \) -printf "$FIRMWARE_ROOT/%P\n" \
+		| LC_ALL=C sort -u > "$tree"
+
+	# Old git copies that no package owns and that the new tree now shadows:
+	# deleting them can't change which firmware gets loaded.
+	while IFS= read -r path; do
+		if [ -L "$path" ] || [ -f "$path" ]; then
+			rm -f "$path"
+			removed=$((removed + 1))
+		fi
+	done < <(LC_ALL=C comm -23 "$tree" "$owned" || true)
+	rm -f "$owned" "$tree"
+	cecho "[INFO] Removed $removed stale unowned firmware files from $FIRMWARE_ROOT." cyan
+
+	# Reinstalling restores dpkg-owned files the old layout overwrote or deleted,
+	# including alternatives-managed links that postinst scripts recreate.
+	if [ "${#fw_pkgs[@]}" -gt 0 ]; then
+		CURRENT_STEP="reinstalling distro firmware packages"
+		cecho "[INFO] Reinstalling firmware packages to restore $FIRMWARE_ROOT to its packaged state:" cyan
+		cecho "[INFO]   ${fw_pkgs[*]}" cyan
+		"$APTGETBIN" "${APT_UNATTENDED[@]}" install --reinstall "${fw_pkgs[@]}" || {
+			Warn_Handler
+			cecho "[INFO] Retry by hand later: apt-get install --reinstall ${fw_pkgs[*]}" cyan
+		}
+	fi
+}
+
+Firmware_Install ()
+{
+	local head="$1" old
+
+	# Refuse to replace an updates/ tree that apt-up didn't create.
+	if [ -d "$FIRMWARE_DEST" ] && [ ! -f "$FIRMWARE_STAMP" ] \
+		&& [ -n "$(find "$FIRMWARE_DEST" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+		cecho "[ERROR] $FIRMWARE_DEST exists but wasn't created by apt-up; refusing to replace it." red
+		cecho "        Move its contents elsewhere (or delete it) and run apt-up again." red
+		cecho "[WARNING] Skipping firmware installation." boldyellow
+		return 0
+	fi
+
+	CURRENT_STEP="installing firmware into a staging directory"
+	cecho "[INFO] Installing firmware ${head:0:12} into a staging directory..." cyan
+	rm -rf "$FIRMWARE_ROOT"/.apt-up-stage.* "$FIRMWARE_ROOT"/.apt-up-old.*
+	# Same filesystem as FIRMWARE_DEST, so the swap below is a rename.
+	FW_STAGE=$(mktemp -d "$FIRMWARE_ROOT/.apt-up-stage.XXXXXX")
+	# Uncompressed on purpose: the kernel tries the plain filename in every
+	# search directory before trying .zst/.xz, so a compressed copy here would
+	# lose to an uncompressed distro file in /lib/firmware.
+	( cd "$FIRMWARE_CACHE_DIR" && ./copy-firmware.sh "$FW_STAGE" ) || Error_Handler
+	chmod 755 "$FW_STAGE"   # mktemp -d creates it 0700
+
+	CURRENT_STEP="activating the new firmware tree"
+	if [ -d "$FIRMWARE_DEST" ]; then
+		if mv -T --exchange "$FW_STAGE" "$FIRMWARE_DEST" 2>/dev/null; then
+			rm -rf "$FW_STAGE"   # now holds the previous tree
+		else
+			# coreutils < 9.5 (or a filesystem without RENAME_EXCHANGE)
+			old="$FIRMWARE_ROOT/.apt-up-old.$$"
+			mv -T "$FIRMWARE_DEST" "$old"
+			if ! mv -T "$FW_STAGE" "$FIRMWARE_DEST"; then
+				mv -T "$old" "$FIRMWARE_DEST" || true
+				Error_Handler
+			fi
+			rm -rf "$old"
+		fi
+	else
+		mv -T "$FW_STAGE" "$FIRMWARE_DEST"
+	fi
+	FW_STAGE=""
+
+	if [ "$FIRMWARE_LEGACY" = "true" ]; then
+		Firmware_Migrate_Legacy
+	fi
+
+	CURRENT_STEP="updating initramfs for new firmware"
+	Regenerate_Initramfs || Error_Handler
+
+	# Recorded last: if anything above failed, the next run retries the install.
+	CURRENT_STEP="recording installed firmware version"
+	mkdir -p "$STATE_DIR"
+	printf '%s\n' "$head" > "$FIRMWARE_STAMP.tmp"
+	mv -f "$FIRMWARE_STAMP.tmp" "$FIRMWARE_STAMP"
+	cecho "[INFO] Firmware ${head:0:12} is now active in $FIRMWARE_DEST." cyan
 }
 
 Update_Firmware ()
 {
-	CURRENT_STEP="updating firmware from linux-firmware"
-	FIRMWARE_DIR="/var/cache/linux-firmware"
-	# Sanity check on firmware directory
-	if [ -e "$FIRMWARE_DIR" ] && [ ! -d "$FIRMWARE_DIR" ]; then
-		cecho "[ERROR] $FIRMWARE_DIR exists but is not a directory." red
-		Error_Handler
-	elif [ -d "$FIRMWARE_DIR" ] && [ ! -w "$FIRMWARE_DIR" ]; then
-		cecho "[ERROR] $FIRMWARE_DIR is not writable. Run as root or fix permissions." red
-		Error_Handler
+	local installed=""
+	Firmware_Repo_Update
+	CURRENT_STEP="comparing installed firmware"
+	if [ -f "$FIRMWARE_STAMP" ]; then
+		installed=$(cat "$FIRMWARE_STAMP")
 	fi
-	# Run in a subshell so the cd doesn't change CWD for the rest of the script
-	(
-	OLD_HASH=""
-	if [ -d "$FIRMWARE_DIR" ]; then
-		cecho "[INFO] Checking for firmware updates..." cyan
-		cd "$FIRMWARE_DIR" || Error_Handler
-		OLD_HASH=$($GITBIN rev-parse HEAD)
-		# Reconcile origin URL in case FIRMWARE_GIT_URL was changed in the config
-		# after the initial clone; silently ignored otherwise.
-		CURRENT_ORIGIN=$($GITBIN remote get-url origin 2>/dev/null || true)
-		if [ -n "$CURRENT_ORIGIN" ] && [ "$CURRENT_ORIGIN" != "$FIRMWARE_GIT_URL" ]; then
-			cecho "[INFO] Firmware source URL changed, updating origin to $FIRMWARE_GIT_URL..." cyan
-			$GITBIN remote set-url origin "$FIRMWARE_GIT_URL" || Warn_Handler
-		fi
-		$GITBIN fetch --depth 1 origin main || Warn_Handler
-		$GITBIN reset --hard origin/main || Warn_Handler
+	if [ "$installed" != "$FIRMWARE_REPO_HEAD" ] || [ ! -d "$FIRMWARE_DEST" ]; then
+		Firmware_Install "$FIRMWARE_REPO_HEAD"
 	else
-		cecho "[INFO] Cloning linux-firmware repository from $FIRMWARE_GIT_URL..." cyan
-		$GITBIN clone --depth 1 "$FIRMWARE_GIT_URL" "$FIRMWARE_DIR" || Error_Handler
-		cd "$FIRMWARE_DIR" || Error_Handler
+		cecho "[INFO] Firmware already up to date (${installed:0:12})." cyan
 	fi
-	NEW_HASH=$($GITBIN rev-parse HEAD)
-	if [ "$OLD_HASH" != "$NEW_HASH" ]; then
-		cecho "[INFO] New firmware detected, preparing installation..." cyan
-		SYMLINK_COUNT=0
-		ENTRY_COUNT=0
-		# Remove broken and recursive symlinks before reinstalling
-		cecho "[INFO] Cleaning broken and recursive symlinks in /lib/firmware..." cyan
-		while IFS= read -r link; do
-			if ! readlink -e "$link" >/dev/null 2>&1; then
-				[ "$ENABLE_LOGGING" = "true" ] && cecho "[INFO] Removing broken or recursive symlink: $link" cyan
-				rm -f "$link" || Warn_Handler
-				if [ ! -e "$link" ]; then
-					SYMLINK_COUNT=$((SYMLINK_COUNT + 1))
-				fi
-			fi
-		done < <(find /lib/firmware -type l -maxdepth 5 2>/dev/null)
-		cecho "[INFO] Removed $SYMLINK_COUNT broken or recursive symlinks." cyan
-		# Preemptively clear WHENCE destinations.
-		# WHENCE uses both quoted ('File: "path"') and unquoted ('File: path') forms;
-		# strip the prefix then optional surrounding quotes to handle both correctly.
-		cecho "[INFO] Scanning for conflicts in /lib/firmware from WHENCE..." cyan
-		TEMP_ENTRIES=$(mktemp)
-		grep -E '^(RawFile|File):' WHENCE \
-			| sed -E 's/^(RawFile|File):[[:space:]]*//' \
-			| sed 's/^"//;s/"[[:space:]]*$//' \
-			| sed 's/[[:space:]]*$//;s/\\//g' \
-			> "$TEMP_ENTRIES"
-					grep -E '^Link:' WHENCE \
-						| sed -E 's/^Link:[[:space:]]*//' \
-						| sed -E 's/[[:space:]]+->.*$//' \
-						| sed 's/^"//;s/"[[:space:]]*$//' \
-						| sed 's/[[:space:]]*$//;s/\\//g' \
-						>> "$TEMP_ENTRIES"
-											while read -r entry; do
-												[ -z "$entry" ] && continue
-												DEST_PATH="/lib/firmware/$entry"
-												if [ -e "$DEST_PATH" ] || [ -L "$DEST_PATH" ]; then
-													if [ -d "$DEST_PATH" ] && [ ! -L "$DEST_PATH" ]; then
-														# Delete conflicting directory
-														[ "$ENABLE_LOGGING" = "true" ] && cecho "[INFO] Removing conflicting directory: $DEST_PATH" cyan
-														rm -rf "$DEST_PATH" || Warn_Handler
-													else
-														# File or symlink
-														[ "$ENABLE_LOGGING" = "true" ] && cecho "[INFO] Removing file or symlink: $DEST_PATH" cyan
-														rm -f "$DEST_PATH" || Warn_Handler
-													fi
-													if [ ! -e "$DEST_PATH" ]; then
-														ENTRY_COUNT=$((ENTRY_COUNT + 1))
-													fi
-												fi
-											done < "$TEMP_ENTRIES"
-											rm -f "$TEMP_ENTRIES"
-											if [ "$ENTRY_COUNT" -gt 0 ]; then
-												cecho "[INFO] Cleared $ENTRY_COUNT files, symlinks, or directories from WHENCE entries." cyan
-											else
-												cecho "[INFO] No files, symlinks, or directories cleared from WHENCE entries." cyan
-											fi
-											# Final sweep: remove any remaining symlinks in /lib/firmware before reinstall.
-											# Catches cases where an entry moved from File: to Link: between WHENCE versions,
-											# leaving a regular file that copy-firmware.sh's 'ln -s' (no -f flag) collides with.
-											STALE_SYMLINKS=$(find /lib/firmware -type l 2>/dev/null | wc -l)
-											if [ "$STALE_SYMLINKS" -gt 0 ]; then
-												find /lib/firmware -type l -delete 2>/dev/null || Warn_Handler
-												cecho "[INFO] Removed $STALE_SYMLINKS remaining symlinks before reinstall." cyan
-											fi
-											# Run the firmware update
-											cecho "[INFO] Installing firmware..." cyan
-											./copy-firmware.sh /lib/firmware || Error_Handler
-											CURRENT_STEP="updating initramfs for new firmware"
-											cecho "[INFO] Updating initramfs..." cyan
-											update-initramfs -k all -u 2>/dev/null || Error_Handler
-										else
-											cecho "[INFO] Firmware already up to date." cyan
+	# A failed fetch means a new kernel may not have been paired with current
+	# firmware; keep the old baseline so the next run tries again.
+	if [ "$FIRMWARE_FETCH_OK" = "true" ] && [ -f "$FIRMWARE_STAMP" ]; then
+		Save_Kernel_Baseline "$(Kernel_Package_State)"
 	fi
-	) # end subshell (preserves CWD for the rest of the script)
 }
 
-Update_Firmware_DryRun() {
+Update_Firmware_DryRun ()
+{
 	CURRENT_STEP="checking firmware update status (dry-run)"
-	FIRMWARE_DIR="/var/cache/linux-firmware"
-
-	if [ ! -d "$FIRMWARE_DIR" ]; then
-		cecho "[DRY-RUN] Would clone linux-firmware repository from $FIRMWARE_GIT_URL" cyan
+	local installed="" remote="" current_origin
+	if [ ! -x "$GITBIN" ]; then
+		cecho "[DRY-RUN] Would install git, clone $FIRMWARE_GIT_URL and install firmware into $FIRMWARE_DEST" cyan
 		return 0
 	fi
-
-	cecho "[DRY-RUN] Checking for firmware updates..." cyan
-
-	# Run in a subshell so the cd doesn't change CWD for the rest of the script
-	(
-	cd "$FIRMWARE_DIR" || Error_Handler
-
-	OLD_HASH=$($GITBIN rev-parse HEAD 2>/dev/null) || {
-		cecho "[DRY-RUN] Would update existing firmware repository" cyan
-			exit 0
-		}
-
-	# Reconcile origin URL in case FIRMWARE_GIT_URL was changed in the config
-	# after the initial clone; silently ignored otherwise.
-	CURRENT_ORIGIN=$($GITBIN remote get-url origin 2>/dev/null || true)
-	if [ -n "$CURRENT_ORIGIN" ] && [ "$CURRENT_ORIGIN" != "$FIRMWARE_GIT_URL" ]; then
-		cecho "[DRY-RUN] Firmware source URL changed:" cyan
-		cecho "[DRY-RUN]   Was: $CURRENT_ORIGIN" cyan
-		cecho "[DRY-RUN]   Now: $FIRMWARE_GIT_URL" cyan
-		cecho "[DRY-RUN] Would update origin to new URL before fetching" cyan
+	if [ -f "$FIRMWARE_STAMP" ]; then
+		installed=$(cat "$FIRMWARE_STAMP")
 	fi
-
-	# Fetch without applying — mirrors the live path (fetch --depth 1 + rev-parse)
-	# so hash comparison is always apples-to-apples. No worktree changes are made:
-	# FETCH_HEAD is written but HEAD and /lib/firmware are never touched.
-	# Note: if the URL changed above, this fetch still uses the old origin (since
-	# remote set-url is a live-only operation); the reported hash reflects the old
-	# source. The live run will update origin before fetching from the new URL.
-	$GITBIN fetch --depth 1 origin main 2>/dev/null || {
-		cecho "[DRY-RUN] Could not reach remote firmware repository" yellow
-			exit 0
-		}
-
-		REMOTE_HASH=$($GITBIN rev-parse FETCH_HEAD 2>/dev/null) || {
-			cecho "[DRY-RUN] Could not determine remote firmware version" yellow
-					exit 0
-				}
-
-				if [ "$OLD_HASH" != "$REMOTE_HASH" ]; then
-					cecho "[DRY-RUN] New firmware available:" cyan
-					cecho "[DRY-RUN]   Current: ${OLD_HASH:0:7}" cyan
-					cecho "[DRY-RUN]   Remote:  ${REMOTE_HASH:0:7}" cyan
-					cecho "[DRY-RUN] Would update firmware files in /lib/firmware" cyan
-					cecho "[DRY-RUN] Would update initramfs for all kernels" cyan
-				else
-					cecho "[DRY-RUN] Firmware already up to date" cyan
-				fi
-				) # end subshell (preserves CWD for the rest of the script)
-			}
-
-			Kernel_Cleanup() {
-				CURRENT_STEP="removing unneeded kernels and headers"
-				CURRENT_KERNEL=$(uname -r)
-				cecho "[INFO] Current running kernel: $CURRENT_KERNEL" cyan
-				# Versioned kernel images only; meta-packages (e.g. linux-image-amd64) excluded
-				KERNEL_IMAGES=$($DPKGBIN --list | awk '/^ii  linux-image-[0-9]/ { print $2 }' | sort -V) || Bypass_Handler
-				# Meta-packages are tracked separately to avoid accidentally marking them for removal
-				KERNEL_META_PACKAGES=$($DPKGBIN --list | awk '/^ii  linux-(image-)?[a-zA-Z]/ { if ($2 !~ /^linux-image-[0-9]/ && $2 !~ /^linux-headers-[0-9]/) print $2 }' | sort) || Bypass_Handler
-				if [ -z "$KERNEL_IMAGES" ]; then
-					cecho "[INFO] No versioned kernel packages found." cyan
-					return 0
-				fi
-				# Find the latest kernel version (highest version number)
-				LATEST_KERNEL=$(echo "$KERNEL_IMAGES" | sed 's/linux-image-//' | sort -V | tail -n 1)
-				cecho "[INFO] Latest installed kernel: $LATEST_KERNEL" cyan
-				# Always keep at least two kernels: current running and one fallback
-				KERNELS_TO_KEEP=""
-				if [ "$CURRENT_KERNEL" = "$LATEST_KERNEL" ]; then
-					# Running the latest; keep the second-newest as fallback
-					SECOND_LATEST=$(echo "$KERNEL_IMAGES" | sed 's/linux-image-//' | sort -V | tail -n 2 | head -n 1)
-					if [ -n "$SECOND_LATEST" ] && [ "$SECOND_LATEST" != "$LATEST_KERNEL" ]; then
-						KERNELS_TO_KEEP="$CURRENT_KERNEL $SECOND_LATEST"
-						cecho "[INFO] Current kernel is latest, keeping: $CURRENT_KERNEL and previous: $SECOND_LATEST" cyan
-					else
-						KERNELS_TO_KEEP="$CURRENT_KERNEL"
-						cecho "[INFO] Only one kernel installed, keeping: $CURRENT_KERNEL" cyan
-					fi
-				else
-					KERNELS_TO_KEEP="$CURRENT_KERNEL $LATEST_KERNEL"
-					cecho "[INFO] Keeping current kernel: $CURRENT_KERNEL and latest kernel: $LATEST_KERNEL" cyan
-				fi
-				PACKAGES_TO_REMOVE=""
-				# Process kernel images
-				for kernel_pkg in $KERNEL_IMAGES; do
-					kernel_version=${kernel_pkg#linux-image-}
-					should_keep=false
-					for keep_version in $KERNELS_TO_KEEP; do
-						if [ "$kernel_version" = "$keep_version" ]; then
-							should_keep=true
-							break
-						fi
-					done
-					if [ "$should_keep" = "false" ]; then
-						PACKAGES_TO_REMOVE="$PACKAGES_TO_REMOVE $kernel_pkg"
-						cecho "[INFO] Marking for removal: $kernel_pkg" cyan
-					fi
-				done
-				# Process kernel headers
-				HEADER_PACKAGES=$($DPKGBIN --list | awk '/^ii  linux-headers-[0-9]/ { print $2 }' | sort) || Bypass_Handler
-				for header_pkg in $HEADER_PACKAGES; do
-					should_keep=false
-
-		# Match against both the full versioned header and the -common variant.
-		# base_version strips the arch suffix (e.g. 6.1.0-37-amd64 -> 6.1.0-37)
-		# to also retain linux-headers-<base>-common packages.
-		for keep_version in $KERNELS_TO_KEEP; do
-			base_version=$(echo "$keep_version" | sed -E 's/-[^-]+$//')
-			if [ "$header_pkg" = "linux-headers-${keep_version}" ] || [ "$header_pkg" = "linux-headers-${base_version}-common" ]; then
-				should_keep=true
-				cecho "[INFO] Keeping headers for kernel $keep_version: $header_pkg" cyan
-				break
-			fi
-		done
-		if [ "$should_keep" = "false" ]; then
-			PACKAGES_TO_REMOVE="$PACKAGES_TO_REMOVE $header_pkg"
-			cecho "[INFO] Marking for removal: $header_pkg" cyan
-		fi
-	done
-	# Deduplicate and strip whitespace
-	PACKAGES_TO_REMOVE=$(echo $PACKAGES_TO_REMOVE | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/^ *//;s/ *$//')
-	# Guard against meta-packages being swept up (e.g. linux-image-amd64)
-	if [ -n "$KERNEL_META_PACKAGES" ]; then
-		FILTERED_PACKAGES=""
-		for pkg in $PACKAGES_TO_REMOVE; do
-			is_meta=false
-			for meta_pkg in $KERNEL_META_PACKAGES; do
-				if [ "$pkg" = "$meta_pkg" ]; then
-					is_meta=true
-					break
-				fi
-			done
-			if [ "$is_meta" = "false" ]; then
-				FILTERED_PACKAGES="$FILTERED_PACKAGES $pkg"
-			fi
-		done
-		PACKAGES_TO_REMOVE=$(echo $FILTERED_PACKAGES | sed 's/^ *//;s/ *$//')
-	fi
-	if [ -n "$PACKAGES_TO_REMOVE" ]; then
-		cecho "[INFO] Found old kernels and headers to remove:" boldcyan
-		for pkg in $PACKAGES_TO_REMOVE; do
-			cecho "[INFO]   - $pkg" cyan
-		done
-		if [ "$INTERACTIVE" = "true" ]; then
-			echo
-			cecho "[WARNING] About to remove the above packages. This will:" boldyellow
-			cecho "          - Keep your current running kernel ($CURRENT_KERNEL) and its headers" boldyellow
-			if [ "$CURRENT_KERNEL" != "$LATEST_KERNEL" ]; then
-				cecho "          - Keep the latest installed kernel ($LATEST_KERNEL) and its headers" boldyellow
-			else
-				# Find the second kernel being kept
-				SECOND_LATEST=$(echo "$KERNEL_IMAGES" | sed 's/linux-image-//' | sort -V | tail -n 2 | head -n 1)
-				if [ -n "$SECOND_LATEST" ] && [ "$SECOND_LATEST" != "$LATEST_KERNEL" ]; then
-					cecho "          - Keep the second-newest kernel version ($SECOND_LATEST) and its headers as fallback" boldyellow
-				fi
-			fi
-			cecho "          - Remove all other kernel versions and their headers" boldyellow
-			echo
-			read -r -p "==> Continue with kernel cleanup? [Y/n] " REPLY
-			case "$REPLY" in
-				( [nN]|[nN][oO] ) 
-					cecho "[INFO] Kernel cleanup skipped by user." cyan
-					return 0
-					;;
-			esac
-		fi
-		# Use aptitude for removal to leverage its dependency resolution
-		cecho "[INFO] Removing old kernel packages..." cyan
-		if [ "$INTERACTIVE" = "true" ]; then
-			$APTITUDEBIN purge $PACKAGES_TO_REMOVE || Warn_Handler
-		else
-			$APTITUDEBIN -y purge $PACKAGES_TO_REMOVE || Warn_Handler
-		fi
+	installed=${installed:-none}
+	if [ ! -d "$FIRMWARE_CACHE_DIR/.git" ]; then
+		cecho "[DRY-RUN] Would clone linux-firmware repository from $FIRMWARE_GIT_URL" cyan
 	else
-		cecho "[INFO] No old kernels or headers to remove." boldcyan
+		current_origin=$("$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote get-url origin 2>/dev/null || true)
+		if [ "$current_origin" != "$FIRMWARE_GIT_URL" ]; then
+			cecho "[DRY-RUN] Would switch firmware origin from $current_origin to $FIRMWARE_GIT_URL" cyan
+		fi
+	fi
+	# ls-remote queries the configured URL without writing anything locally.
+	remote=$(GIT_TERMINAL_PROMPT=0 "$GITBIN" ls-remote "$FIRMWARE_GIT_URL" refs/heads/main 2>/dev/null | cut -f1) || remote=""
+	if [ -z "$remote" ]; then
+		cecho "[DRY-RUN] Could not reach $FIRMWARE_GIT_URL" yellow
+	elif [ "$remote" != "$installed" ] || [ ! -d "$FIRMWARE_DEST" ]; then
+		cecho "[DRY-RUN] New firmware available:" cyan
+		cecho "[DRY-RUN]   Installed: ${installed:0:12}" cyan
+		cecho "[DRY-RUN]   Remote:    ${remote:0:12}" cyan
+		cecho "[DRY-RUN] Would install it into $FIRMWARE_DEST and update initramfs for all kernels" cyan
+	else
+		cecho "[DRY-RUN] Firmware already up to date (${installed:0:12})" cyan
+	fi
+	if [ "$FIRMWARE_LEGACY" = "true" ]; then
+		cecho "[DRY-RUN] Would migrate from the legacy layout: remove unowned git copies from $FIRMWARE_ROOT" cyan
+		cecho "[DRY-RUN] that the new tree shadows, then reinstall these packages:" cyan
+		cecho "[DRY-RUN]   $(Firmware_Packages | tr '\n' ' ')" cyan
 	fi
 }
 
-Kernel_Cleanup_DryRun() {
-	CURRENT_STEP="checking kernel cleanup status (dry-run)"
+# The tree in FIRMWARE_DEST overrides distro firmware for as long as it exists,
+# so a disabled-but-present tree slowly turns into a downgrade.
+Firmware_Stale_Warning ()
+{
+	if [ "$FIRMWARE_CLI_SKIP" = "true" ] || [ ! -f "$FIRMWARE_STAMP" ] || [ ! -d "$FIRMWARE_DEST" ]; then
+		return 0
+	fi
+	cecho "[WARNING] $FIRMWARE_DEST (synced $(date -r "$FIRMWARE_STAMP" '+%Y-%m-%d')) still overrides distro firmware." boldyellow
+	cecho "          Run 'apt-up --purge-firmware' to remove it and use packaged firmware only." boldyellow
+}
+
+# --purge-firmware
+Purge_Firmware ()
+{
+	CURRENT_STEP="removing the git firmware tree"
+	if [ ! -d "$FIRMWARE_DEST" ]; then
+		cecho "[INFO] $FIRMWARE_DEST does not exist; nothing to remove." cyan
+		return 0
+	fi
+	if [ ! -f "$FIRMWARE_STAMP" ]; then
+		cecho "[ERROR] $FIRMWARE_DEST wasn't created by apt-up; leaving it alone." red
+		exit 1
+	fi
+	if [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] Would remove $FIRMWARE_DEST and update initramfs for all kernels" cyan
+		return 0
+	fi
+	if [ "$INTERACTIVE" = "true" ]; then
+		Ask "==> Remove $FIRMWARE_DEST and fall back to distro firmware? [y/N] "
+		case "$REPLY" in
+			[yY]|[yY][eE][sS]) ;;
+			*) cecho "[INFO] Cancelled." cyan; return 0 ;;
+		esac
+	fi
+	rm -rf "$FIRMWARE_DEST"
+	rm -f "$FIRMWARE_STAMP" "$KERNEL_BASELINE_FILE"
+	cecho "[INFO] Removed $FIRMWARE_DEST." cyan
+	CURRENT_STEP="updating initramfs after removing firmware"
+	Regenerate_Initramfs || Error_Handler
+	if [ -d "$FIRMWARE_CACHE_DIR" ]; then
+		cecho "[INFO] The git checkout in $FIRMWARE_CACHE_DIR was kept; delete it to reclaim the space." cyan
+	fi
+	if [ "$ENABLE_FIRMWARE_UPDATE" != "false" ]; then
+		cecho "[INFO] Firmware updates are still enabled in $CONFIG_FILE; the next sync will reinstall the tree." cyan
+	fi
+}
+
+## KERNEL CLEANUP ##
+In_List ()
+{
+	local needle="$1" item
+	shift
+	for item in "$@"; do
+		if [ "$item" = "$needle" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Works out what to keep and what to remove; shared by the live and dry-run
+# paths. Kernel releases come from the /boot/vmlinuz-* file each image package
+# ships, not from its name, so -unsigned images map to their real release and
+# -dbg packages (no vmlinuz) are never mistaken for kernels.
+Plan_Kernel_Cleanup ()
+{
+	CURRENT_STEP="planning kernel cleanup"
+	local pkg rel base keep newest second matched
+	local -A image_release=()
+	local -a releases=() header_pkgs=()
 
 	CURRENT_KERNEL=$(uname -r)
-	cecho "[DRY-RUN] Current running kernel: $CURRENT_KERNEL" cyan
+	KERNELS_TO_KEEP=()
+	PACKAGES_TO_REMOVE=()
 
-	# Versioned kernel images only; meta-packages (e.g. linux-image-amd64) excluded
-	KERNEL_IMAGES=$($DPKGBIN --list | awk '/^ii  linux-image-[0-9]/ { print $2 }' | sort -V) || Bypass_Handler
+	# shellcheck disable=SC2016
+	while IFS= read -r pkg; do
+		# No early 'q' in sed: quitting early would SIGPIPE dpkg-query under pipefail.
+		rel=$("$DPKGQUERYBIN" -L "$pkg" 2>/dev/null | sed -n 's#^/boot/vmlinuz-##p') || rel=""
+		rel="${rel%%$'\n'*}"
+		if [ -n "$rel" ]; then
+			image_release[$pkg]="$rel"
+		fi
+	done < <({ "$DPKGQUERYBIN" -W -f='${db:Status-Abbrev}\t${Package}\n' 'linux-image-[0-9]*' 2>/dev/null || true; } \
+		| awk -F'\t' '$1 ~ /^ii/ { print $2 }')
 
-	# Meta-packages are tracked separately to avoid accidentally marking them for removal
-	KERNEL_META_PACKAGES=$($DPKGBIN --list | awk '/^ii  linux-(image-)?[a-zA-Z]/ { if ($2 !~ /^linux-image-[0-9]/ && $2 !~ /^linux-headers-[0-9]/) print $2 }' | sort) || Bypass_Handler
-
-	if [ -z "$KERNEL_IMAGES" ]; then
-		cecho "[DRY-RUN] No versioned kernel packages found." cyan
+	if [ "${#image_release[@]}" -eq 0 ]; then
 		return 0
 	fi
+	mapfile -t releases < <(printf '%s\n' "${image_release[@]}" | sort -uV)
+	newest="${releases[${#releases[@]}-1]}"
+	second=""
+	if [ "${#releases[@]}" -ge 2 ]; then
+		second="${releases[${#releases[@]}-2]}"
+	fi
+	LATEST_KERNEL="$newest"
 
-	LATEST_KERNEL=$(echo "$KERNEL_IMAGES" | sed 's/linux-image-//' | sort -V | tail -n 1)
-	cecho "[DRY-RUN] Latest installed kernel: $LATEST_KERNEL" cyan
-
-	# Always keep at least two kernels: current running and one fallback
-	KERNELS_TO_KEEP=""
-	if [ "$CURRENT_KERNEL" = "$LATEST_KERNEL" ]; then
-		# Running the latest; keep the second-newest as fallback
-		SECOND_LATEST=$(echo "$KERNEL_IMAGES" | sed 's/linux-image-//' | sort -V | tail -n 2 | head -n 1)
-		if [ -n "$SECOND_LATEST" ] && [ "$SECOND_LATEST" != "$LATEST_KERNEL" ]; then
-			KERNELS_TO_KEEP="$CURRENT_KERNEL $SECOND_LATEST"
-			cecho "[DRY-RUN] Would keep: $CURRENT_KERNEL and previous: $SECOND_LATEST" cyan
-		else
-			KERNELS_TO_KEEP="$CURRENT_KERNEL"
-			cecho "[DRY-RUN] Only one kernel installed, would keep: $CURRENT_KERNEL" cyan
+	# Keep the running kernel plus the newest. If the running kernel IS the
+	# newest, or isn't packaged at all (self-built), keep the second-newest too
+	# so there are always two packaged kernels to boot.
+	KERNELS_TO_KEEP=("$CURRENT_KERNEL")
+	if [ "$newest" != "$CURRENT_KERNEL" ]; then
+		KERNELS_TO_KEEP+=("$newest")
+	fi
+	if [ -n "$second" ] && { [ "$newest" = "$CURRENT_KERNEL" ] || ! In_List "$CURRENT_KERNEL" "${releases[@]}"; }; then
+		if ! In_List "$second" "${KERNELS_TO_KEEP[@]}"; then
+			KERNELS_TO_KEEP+=("$second")
 		fi
-	else
-		KERNELS_TO_KEEP="$CURRENT_KERNEL $LATEST_KERNEL"
-		cecho "[DRY-RUN] Would keep current: $CURRENT_KERNEL and latest: $LATEST_KERNEL" cyan
 	fi
 
-	# Build list of all packages to remove
-	PACKAGES_TO_REMOVE=""
-
-	# Process kernel images
-	for kernel_pkg in $KERNEL_IMAGES; do
-		kernel_version=${kernel_pkg#linux-image-}
-		should_keep=false
-		for keep_version in $KERNELS_TO_KEEP; do
-			if [ "$kernel_version" = "$keep_version" ]; then
-				should_keep=true
-				break
-			fi
-		done
-		if [ "$should_keep" = "false" ]; then
-			PACKAGES_TO_REMOVE="$PACKAGES_TO_REMOVE $kernel_pkg"
+	for pkg in "${!image_release[@]}"; do
+		if ! In_List "${image_release[$pkg]}" "${KERNELS_TO_KEEP[@]}"; then
+			PACKAGES_TO_REMOVE+=("$pkg")
 		fi
 	done
 
-	# Process kernel headers; match full versioned header and -common variant
-	HEADER_PACKAGES=$($DPKGBIN --list | awk '/^ii  linux-headers-[0-9]/ { print $2 }' | sort) || Bypass_Handler
-	for header_pkg in $HEADER_PACKAGES; do
-		should_keep=false
-		for keep_version in $KERNELS_TO_KEEP; do
-			base_version=$(echo "$keep_version" | sed -E 's/-[^-]+$//')
-			if [ "$header_pkg" = "linux-headers-${keep_version}" ] || [ "$header_pkg" = "linux-headers-${base_version}-common" ]; then
-				should_keep=true
+	# shellcheck disable=SC2016
+	mapfile -t header_pkgs < <({ "$DPKGQUERYBIN" -W -f='${db:Status-Abbrev}\t${Package}\n' 'linux-headers-[0-9]*' 2>/dev/null || true; } \
+		| awk -F'\t' '$1 ~ /^ii/ { print $2 }')
+	for pkg in "${header_pkgs[@]}"; do
+		# Match the versioned headers and the shared arch-independent package:
+		# Debian names it with -common (6.12.57+deb13-amd64 ->
+		# linux-headers-6.12.57+deb13-common), Ubuntu/Mint without a suffix
+		# (6.8.0-45-generic -> linux-headers-6.8.0-45).
+		matched=false
+		for keep in "${KERNELS_TO_KEEP[@]}"; do
+			base="${keep%-*}"
+			if [ "$pkg" = "linux-headers-${keep}" ] || [ "$pkg" = "linux-headers-${base}-common" ] \
+				|| [ "$pkg" = "linux-headers-${base}" ]; then
+				matched=true
 				break
 			fi
 		done
-		if [ "$should_keep" = "false" ]; then
-			PACKAGES_TO_REMOVE="$PACKAGES_TO_REMOVE $header_pkg"
+		if [ "$matched" = "false" ]; then
+			PACKAGES_TO_REMOVE+=("$pkg")
 		fi
 	done
 
-	# Deduplicate and strip whitespace
-	PACKAGES_TO_REMOVE=$(echo $PACKAGES_TO_REMOVE | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/^ *//;s/ *$//')
-
-	# Guard against meta-packages being swept up (e.g. linux-image-amd64)
-	if [ -n "$KERNEL_META_PACKAGES" ]; then
-		FILTERED_PACKAGES=""
-		for pkg in $PACKAGES_TO_REMOVE; do
-			is_meta=false
-			for meta_pkg in $KERNEL_META_PACKAGES; do
-				if [ "$pkg" = "$meta_pkg" ]; then
-					is_meta=true
-					break
-				fi
-			done
-			if [ "$is_meta" = "false" ]; then
-				FILTERED_PACKAGES="$FILTERED_PACKAGES $pkg"
-			fi
-		done
-		PACKAGES_TO_REMOVE=$(echo $FILTERED_PACKAGES | sed 's/^ *//;s/ *$//')
-	fi
-
-	if [ -n "$PACKAGES_TO_REMOVE" ]; then
-		cecho "[DRY-RUN] Would remove these packages:" boldcyan
-		for pkg in $PACKAGES_TO_REMOVE; do
-			cecho "[DRY-RUN]   - $pkg" cyan
-		done
-
-		# Calculate approximate size savings
-		TOTAL_SIZE=$($DPKGQUERYBIN -W -f='${Installed-Size}\n' $PACKAGES_TO_REMOVE 2>/dev/null | awk '{sum+=$1} END {printf "%.1f MB", sum/1024}') || TOTAL_SIZE="unknown"
-		cecho "[DRY-RUN] Would free approximately: $TOTAL_SIZE" cyan
-	else
-		cecho "[DRY-RUN] No old kernels or headers to remove" boldcyan
+	if [ "${#PACKAGES_TO_REMOVE[@]}" -gt 0 ]; then
+		mapfile -t PACKAGES_TO_REMOVE < <(printf '%s\n' "${PACKAGES_TO_REMOVE[@]}" | sort -uV)
 	fi
 }
 
-Dist_Upgrade() {
-	CURRENT_STEP="performing distribution upgrade"
+Kernel_Cleanup ()
+{
+	local prefix="[INFO]" pkg total_size
+	if [ "$DRY_RUN" = "true" ]; then
+		prefix="[DRY-RUN]"
+	fi
+	Plan_Kernel_Cleanup
+	CURRENT_STEP="removing unneeded kernels and headers"
+	cecho "$prefix Current running kernel: $CURRENT_KERNEL" cyan
+	if [ "${#KERNELS_TO_KEEP[@]}" -eq 0 ]; then
+		cecho "$prefix No packaged kernels found." cyan
+		return 0
+	fi
+	cecho "$prefix Latest installed kernel: $LATEST_KERNEL" cyan
+	cecho "$prefix Keeping: ${KERNELS_TO_KEEP[*]}" cyan
 
-	# Check if sources.list exists and is readable
-	if [ ! -r /etc/apt/sources.list ]; then
-		cecho "[ERROR] Cannot read /etc/apt/sources.list" red
+	if [ "${#PACKAGES_TO_REMOVE[@]}" -eq 0 ]; then
+		cecho "$prefix No old kernels or headers to remove." boldcyan
+		return 0
+	fi
+
+	if [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] Would remove these packages:" boldcyan
+	else
+		cecho "[INFO] Found old kernels and headers to remove:" boldcyan
+	fi
+	for pkg in "${PACKAGES_TO_REMOVE[@]}"; do
+		cecho "$prefix   - $pkg" cyan
+	done
+
+	if [ "$DRY_RUN" = "true" ]; then
+		# shellcheck disable=SC2016
+		total_size=$("$DPKGQUERYBIN" -W -f='${Installed-Size}\n' "${PACKAGES_TO_REMOVE[@]}" 2>/dev/null \
+			| awk '{ sum += $1 } END { printf "%.1f MB", sum / 1024 }') || total_size="unknown"
+		cecho "[DRY-RUN] Would free approximately: $total_size" cyan
+		return 0
+	fi
+
+	if [ "$INTERACTIVE" = "true" ]; then
+		echo
+		cecho "[WARNING] About to purge the above packages. Kernels kept: ${KERNELS_TO_KEEP[*]}" boldyellow
+		echo
+		Ask "==> Continue with kernel cleanup? [Y/n] "
+		case "$REPLY" in
+			[nN]|[nN][oO])
+				cecho "[INFO] Kernel cleanup skipped by user." cyan
+				return 0
+				;;
+		esac
+	fi
+	cecho "[INFO] Removing old kernel packages..." cyan
+	"$APTITUDEBIN" "${APT_UNATTENDED[@]}" purge "${PACKAGES_TO_REMOVE[@]}" || Warn_Handler
+}
+
+## DIST UPGRADE ##
+# Sets SOURCES_CODENAME and SOURCES_STALE. Returns 1 if no apt sources exist.
+# Handles both one-line (.list) and deb822 (.sources) formats.
+Check_Upgrade_Sources ()
+{
+	local f
+	local -a files=()
+	for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+		if [ -f "$f" ]; then
+			files+=("$f")
+		fi
+	done
+	if [ "${#files[@]}" -eq 0 ]; then
+		return 1
+	fi
+	SOURCES_CODENAME=""
+	SOURCES_STALE=false
+	if [ -r /etc/os-release ]; then
+		# shellcheck disable=SC1091
+		SOURCES_CODENAME=$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}") || SOURCES_CODENAME=""
+	fi
+	# Heuristic: a release upgrade needs sources pointed away from the release
+	# that's installed now. Sources using suite aliases (stable) won't trigger it.
+	if [ -n "$SOURCES_CODENAME" ] && grep -qsE "^[^#]*\\<${SOURCES_CODENAME}\\>" "${files[@]}"; then
+		SOURCES_STALE=true
+	fi
+	return 0
+}
+
+Dist_Upgrade_Checklist ()
+{
+	local prefix="$1"
+	cecho "$prefix Before running a distribution upgrade, you should:" cyan
+	cecho "$prefix   1. Point your apt sources (sources.list / *.sources) at the new release" cyan
+	cecho "$prefix   2. Backup your system and important data" cyan
+	cecho "$prefix   3. Review the release notes for your distribution" cyan
+	cecho "$prefix   4. Ensure you have adequate disk space" cyan
+	cecho "$prefix   5. Consider running from a terminal multiplexer (tmux/screen)" cyan
+	echo
+}
+
+Dist_Upgrade ()
+{
+	CURRENT_STEP="performing distribution upgrade"
+	if ! Check_Upgrade_Sources; then
+		cecho "[ERROR] No apt sources found in /etc/apt/sources.list or /etc/apt/sources.list.d/" red
 		Error_Handler
 	fi
 
 	cecho "[WARNING] Distribution upgrade mode enabled" boldyellow
 	cecho "[WARNING] This performs a major version upgrade using 'apt full-upgrade'" boldyellow
 	echo
-	cecho "[INFO] Before running a distribution upgrade, you should:" cyan
-	cecho "       1. Update /etc/apt/sources.list to point to the new release" cyan
-	cecho "       2. Backup your system and important data" cyan
-	cecho "       3. Review the release notes for your distribution" cyan
-	cecho "       4. Ensure you have adequate disk space" cyan
-	cecho "       5. Consider running from a terminal multiplexer (tmux/screen)" cyan
-	echo
+	Dist_Upgrade_Checklist "[INFO]"
 
-	# Heuristic check only: warns if sources still reference old codenames,
-	# but cannot definitively determine whether sources are upgrade-ready.
-	if grep -qE '^\s*deb.*\s+(oldstable|oldoldstable)\s+' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null; then
-		cecho "[WARNING] Sources may still reference old release codenames" boldyellow
-		cecho "          Check your sources configuration before proceeding" boldyellow
+	if [ "$SOURCES_STALE" = "true" ]; then
+		cecho "[WARNING] Your apt sources still reference the installed release ($SOURCES_CODENAME)." boldyellow
+		cecho "          A release upgrade needs them pointed at the new release first." boldyellow
 		echo
 	fi
 
 	if [ "$INTERACTIVE" = "true" ]; then
-		echo
 		cecho "[IMPORTANT] Distribution upgrades can take considerable time and may require" boldmagenta
 		cecho "            manual intervention for configuration file conflicts." boldmagenta
 		echo
-		read -r -p "==> Have you updated sources.list and are ready to proceed? [y/N] " REPLY
+		Ask "==> Have you updated your apt sources and are ready to proceed? [y/N] "
 		case "$REPLY" in
-			( [yY]|[yY][eE][sS] ) 
+			[yY]|[yY][eE][sS])
 				cecho "[INFO] Proceeding with distribution upgrade..." cyan
 				;;
 			*)
 				cecho "[INFO] Distribution upgrade cancelled by user." cyan
-				cecho "[INFO] Update /etc/apt/sources.list when ready, then run with --dist-upgrade" cyan
+				cecho "[INFO] Update your apt sources when ready, then run with --dist-upgrade" cyan
 				return 0
 				;;
 		esac
 	else
 		cecho "[WARNING] Running distribution upgrade in non-interactive mode" boldyellow
-		cecho "[WARNING] This may fail if manual intervention is required" boldyellow
+		cecho "[WARNING] Conffile conflicts will keep your current files (--force-confold)" boldyellow
 		cecho "[INFO] Consider running interactively for better control" cyan
 	fi
 
 	cecho "[INFO] Updating package lists..." cyan
-	$APTBIN update || {
-		cecho "[ERROR] Failed to update package lists" red
-			cecho "[ERROR] Check your sources.list configuration" red
-			Error_Handler
-		}
+	"$APTBIN" update || {
+		cecho "[ERROR] Failed to update package lists; check your apt sources" red
+		Error_Handler
+	}
 
 	# Per the Debian upgrade guide: perform a minimal upgrade before the full upgrade
 	# to resolve any held-back packages with minimal disruption.
 	cecho "[INFO] Performing minimal upgrade first..." cyan
-	if [ "$INTERACTIVE" = "true" ]; then
-		$APTBIN upgrade || {
-			cecho "[ERROR] Minimal upgrade failed" red
-					Error_Handler
-				}
-			else
-				$APTBIN -y upgrade || {
-					cecho "[ERROR] Minimal upgrade failed" red
-									Error_Handler
-								}
-	fi
+	"$APTBIN" "${APT_UNATTENDED[@]}" upgrade || {
+		cecho "[ERROR] Minimal upgrade failed" red
+		Error_Handler
+	}
 
 	cecho "[INFO] Performing full distribution upgrade..." cyan
 	cecho "[INFO] This may take a considerable amount of time..." cyan
-
-	if [ "$INTERACTIVE" = "true" ]; then
-		$APTBIN full-upgrade || {
-			cecho "[ERROR] Distribution upgrade failed" red
-					cecho "[ERROR] System may be in an inconsistent state" red
-					cecho "[INFO] Run 'apt --fix-broken install' to attempt recovery" cyan
-					Error_Handler
-				}
-			else
-				# DEBIAN_FRONTEND=noninteractive and --force-conf* suppress debconf prompts
-				# and auto-resolve config file conflicts without halting an unattended run.
-				DEBIAN_FRONTEND=noninteractive $APTBIN -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" full-upgrade || {
-					cecho "[ERROR] Distribution upgrade failed" red
-									cecho "[ERROR] System may be in an inconsistent state" red
-									cecho "[INFO] Run 'apt --fix-broken install' to attempt recovery" cyan
-									Error_Handler
-								}
-	fi
+	"$APTBIN" "${APT_UNATTENDED[@]}" full-upgrade || {
+		cecho "[ERROR] Distribution upgrade failed" red
+		cecho "[ERROR] System may be in an inconsistent state" red
+		cecho "[INFO] Run 'apt --fix-broken install' to attempt recovery" cyan
+		Error_Handler
+	}
 
 	cecho "[INFO] Distribution upgrade completed successfully" boldgreen
 	echo
@@ -1068,62 +1313,222 @@ Dist_Upgrade() {
 	echo
 }
 
-Dist_Upgrade_DryRun() {
+Dist_Upgrade_DryRun ()
+{
 	CURRENT_STEP="simulating distribution upgrade (dry-run)"
-
-	# Check if sources.list exists and is readable
-	if [ ! -r /etc/apt/sources.list ]; then
-		cecho "[DRY-RUN] Cannot read /etc/apt/sources.list" red
-		return 1
+	local upgrade_count remove_count
+	if ! Check_Upgrade_Sources; then
+		cecho "[DRY-RUN] No apt sources found; a real run would abort here" red
+		return 0
 	fi
 
 	cecho "[DRY-RUN] Distribution upgrade simulation mode" boldcyan
 	echo
-	cecho "[DRY-RUN] Pre-upgrade checklist items to review:" cyan
-	cecho "[DRY-RUN]   1. Update /etc/apt/sources.list to point to new release" cyan
-	cecho "[DRY-RUN]   2. Backup system and important data" cyan
-	cecho "[DRY-RUN]   3. Review release notes for your distribution" cyan
-	cecho "[DRY-RUN]   4. Ensure adequate disk space available" cyan
-	echo
-
-	# Heuristic check only; warns if sources still reference old codenames.
-	if grep -qE '^\s*deb.*\s+(oldstable|oldoldstable)\s+' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null; then
-		cecho "[DRY-RUN] Sources may reference old release codenames" yellow
+	Dist_Upgrade_Checklist "[DRY-RUN]"
+	if [ "$SOURCES_STALE" = "true" ]; then
+		cecho "[DRY-RUN] Apt sources still reference the installed release ($SOURCES_CODENAME)" yellow
 	fi
 
 	cecho "[DRY-RUN] Downloading latest package lists from configured sources..." cyan
-	$APTBIN update || {
-		cecho "[DRY-RUN] Could not update package lists (check sources.list)" yellow
-	}
+	"$APTBIN" update || cecho "[DRY-RUN] Could not update package lists (check your apt sources)" yellow
 
 	cecho "[DRY-RUN] Simulating minimal upgrade..." cyan
-	$APTBIN -s upgrade 2>/dev/null | grep -E '^(Inst|Remv|Conf)' | head -n 10 || Bypass_Handler
+	# awk reads all input (no early exit), so nothing upstream dies of SIGPIPE.
+	{ "$APTBIN" -s upgrade 2>/dev/null || true; } | awk '/^(Inst|Remv|Conf)/ && n++ < 10'
 
-	# Simulate full upgrade - capture once, reuse for display and summary counts
 	cecho "[DRY-RUN] Simulating full distribution upgrade..." cyan
-	FULL_UPGRADE_SIM=$($APTBIN -s full-upgrade 2>/dev/null) || Bypass_Handler
-	echo "$FULL_UPGRADE_SIM" | grep -E '^(Inst|Remv|Conf)' | head -n 20
+	FULL_UPGRADE_SIM=$("$APTBIN" -s full-upgrade 2>/dev/null) || Bypass_Handler
+	printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^(Inst|Remv|Conf)/ && n++ < 20'
 
-	# grep -c outputs "0" on no matches but exits non-zero, so || true is required
-	# to prevent the ERR trap from firing in pipefail mode.
-	UPGRADE_COUNT=$(echo "$FULL_UPGRADE_SIM" | grep -c '^Inst' || true)
-	REMOVE_COUNT=$(echo "$FULL_UPGRADE_SIM"  | grep -c '^Remv' || true)
+	upgrade_count=$(printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^Inst/ { n++ } END { print n + 0 }')
+	remove_count=$(printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^Remv/ { n++ } END { print n + 0 }')
 
 	echo
 	cecho "[DRY-RUN] Distribution upgrade summary:" boldcyan
-	cecho "[DRY-RUN]   Packages to upgrade: $UPGRADE_COUNT" cyan
-	cecho "[DRY-RUN]   Packages to remove: $REMOVE_COUNT" cyan
+	cecho "[DRY-RUN]   Packages to upgrade: $upgrade_count" cyan
+	cecho "[DRY-RUN]   Packages to remove: $remove_count" cyan
 	cecho "[DRY-RUN] Would perform full upgrade using 'apt full-upgrade'" cyan
-	cecho "[DRY-RUN] Would provide post-upgrade recommendations" cyan
 	echo
 }
 
+## MAIN SECTIONS ##
+System_Update ()
+{
+	local summary upgrade_count install_count remove_count shown_lines
+	if [ "$DRY_RUN" = "true" ]; then
+		Print_Header "Simulating system update..."
+		cecho "[DRY-RUN] Downloading latest package lists..." cyan
+	else
+		Print_Header "Checking for updated files..."
+	fi
+	CURRENT_STEP="checking for updated packages"
+	"$APTITUDEBIN" update || Warn_Handler
+
+	CURRENT_STEP="updating the system"
+	if [ "$DRY_RUN" = "true" ]; then
+		Print_Header "Showing available updates..."
+		UPGRADE_OUTPUT=$("$APTITUDEBIN" "${APT_UNATTENDED[@]}" -s full-upgrade 2>/dev/null) || Bypass_Handler
+		# aptitude's summary line: "N packages upgraded, N newly installed, N to remove..."
+		summary=$(printf '%s\n' "$UPGRADE_OUTPUT" | grep -E '^[0-9]+ package' || true)
+		upgrade_count=$(sed -nE 's/^([0-9]+) packages? upgraded.*/\1/p' <<< "$summary")
+		install_count=$(sed -nE 's/.* ([0-9]+) newly installed.*/\1/p' <<< "$summary")
+		remove_count=$(sed -nE 's/.* ([0-9]+) to remove.*/\1/p' <<< "$summary")
+		upgrade_count=${upgrade_count:-0}
+		install_count=${install_count:-0}
+		remove_count=${remove_count:-0}
+		if [ "$((upgrade_count + install_count + remove_count))" -gt 0 ]; then
+			cecho "[DRY-RUN] Packages that would be upgraded/installed:" cyan
+			# Strip download/disk size lines and the interactive confirmation prompt
+			printf '%s\n' "$UPGRADE_OUTPUT" | awk '!/^(Need to get|After this|Do you want)/ && n++ < 20'
+			shown_lines=$(printf '%s\n' "$UPGRADE_OUTPUT" | awk '!/^(Need to get|After this|Do you want)/ { n++ } END { print n + 0 }')
+			if [ "$shown_lines" -gt 20 ]; then
+				cecho "[DRY-RUN] ... ($((shown_lines - 20)) more lines)" cyan
+			fi
+			cecho "[DRY-RUN] Summary: $upgrade_count to upgrade, $install_count to install, $remove_count to remove" cyan
+		else
+			cecho "[DRY-RUN] System is already up to date" cyan
+		fi
+	else
+		Print_Header "Updating files if necessary..."
+		"$APTITUDEBIN" "${APT_UNATTENDED[@]}" full-upgrade || Warn_Handler
+	fi
+}
+
+Flatpak_Update ()
+{
+	local updates count
+	CURRENT_STEP="updating flatpaks"
+	if [ "$DRY_RUN" = "true" ]; then
+		Print_Header "Checking flatpak updates..."
+		# flatpak has no native dry-run; remote-ls --updates lists pending updates
+		# without downloading or applying anything.
+		cecho "[DRY-RUN] Checking for available Flatpak updates..." cyan
+		if ! updates=$("$FLATPAKBIN" remote-ls --updates 2>/dev/null); then
+			cecho "[DRY-RUN] Could not query Flatpak remotes" yellow
+		elif [ -z "$updates" ]; then
+			cecho "[DRY-RUN] No Flatpak updates available" cyan
+		else
+			cecho "[DRY-RUN] Available Flatpak updates:" cyan
+			while IFS= read -r line; do
+				cecho "[DRY-RUN]   $line" cyan
+			done < <(printf '%s\n' "$updates" | awk 'n++ < 10')
+			count=$(printf '%s\n' "$updates" | awk 'END { print NR }')
+			if [ "$count" -gt 10 ]; then
+				cecho "[DRY-RUN] ... and $((count - 10)) more updates" cyan
+			fi
+		fi
+	else
+		Print_Header "Updating flatpak packages..."
+		if [ "$INTERACTIVE" = "false" ]; then
+			"$FLATPAKBIN" update -y || Warn_Handler
+		else
+			"$FLATPAKBIN" update || Warn_Handler
+		fi
+	fi
+}
+
+Cache_Clean ()
+{
+	local apt_cache_size
+	if [ "$DRY_RUN" = "true" ]; then
+		Print_Header "Checking apt cache size..."
+		CURRENT_STEP="checking cache size (dry-run)"
+		apt_cache_size=$(du -sh /var/cache/apt/archives 2>/dev/null | awk '{ print $1 }') || apt_cache_size="unknown"
+		cecho "[DRY-RUN] Would clean apt cache (~${apt_cache_size:-unknown})" cyan
+	else
+		Print_Header "Cleaning out the apt cache..."
+		# apt, apt-get and aptitude all clean the same /var/cache/apt/archives.
+		CURRENT_STEP="cleaning apt cache"
+		"$APTGETBIN" clean || Warn_Handler
+		cecho "[INFO] Finished cleaning cache." cyan
+	fi
+}
+
+Firmware_Section ()
+{
+	local reason="" new_kernels=""
+	CURRENT_STEP="deciding whether to update firmware"
+	FIRMWARE_LEGACY=false
+	if Firmware_Is_Legacy; then
+		FIRMWARE_LEGACY=true
+	fi
+	case "$ENABLE_FIRMWARE_UPDATE" in
+		false)
+			Print_Header "Skipping firmware updates..."
+			if [ "$DRY_RUN" = "true" ]; then
+				cecho "[DRY-RUN] Firmware updates disabled" cyan
+			else
+				cecho "[INFO] Firmware updates disabled." cyan
+			fi
+			Firmware_Stale_Warning
+			return 0
+			;;
+		true)
+			reason="Firmware updates set to always."
+			;;
+		kernel)
+			new_kernels=$(New_Kernel_Packages)
+			if [ "$FIRMWARE_LEGACY" = "true" ]; then
+				reason="Migrating firmware from the old layout into $FIRMWARE_DEST."
+			elif [ -n "$new_kernels" ]; then
+				reason="Kernel installed since the last firmware sync, pairing a firmware update with it."
+			elif [ -f "$FIRMWARE_STAMP" ] && [ ! -d "$FIRMWARE_DEST" ]; then
+				reason="Installed firmware tree is missing, reinstalling."
+			elif [ "$DRY_RUN" = "true" ] && [[ "${UPGRADE_OUTPUT:-}${FULL_UPGRADE_SIM:-}" == *linux-image* ]]; then
+				# Nothing was installed, so the simulated upgrade output stands in.
+				reason="Kernel update pending, firmware update would be paired with it."
+			fi
+			if [ -z "$reason" ]; then
+				Print_Header "Skipping firmware updates..."
+				cecho "[INFO] No kernel installed since the last firmware sync, leaving firmware alone." cyan
+				cecho "[INFO] Use --update-firmware to update firmware unconditionally." cyan
+				return 0
+			fi
+			;;
+	esac
+
+	if [ "$DRY_RUN" = "true" ]; then
+		Print_Header "Checking firmware status..."
+	else
+		Print_Header "Updating kernel firmware..."
+	fi
+	cecho "[INFO] $reason" cyan
+	if [ -n "$new_kernels" ]; then
+		while IFS= read -r line; do
+			cecho "[INFO]   $line" cyan
+		done <<< "$new_kernels"
+	fi
+	if [ "$DRY_RUN" = "true" ]; then
+		Update_Firmware_DryRun
+	else
+		Update_Firmware
+	fi
+}
+
 ## EXECUTION ##
+Init_Colors
 Set_BASH_Options
-Load_Config
 Parse_Arguments "$@"
+Require_Root
+Acquire_Lock
+if [ "$ACTION" = "install" ] || [ "$ACTION" = "reset-config" ]; then
+	# Don't source the config: a broken one is exactly what --reset-config fixes.
+	Apply_CLI_Overrides
+else
+	Load_Config
+	Apply_CLI_Overrides
+fi
+
+case "$ACTION" in
+	install)        Install_Skeleton; exit 0 ;;
+	reset-config)   Reset_Config; exit 0 ;;
+	purge-firmware) Detect_Bin_Paths; Purge_Firmware; exit 0 ;;
+esac
+
 Initialize_Logging
+Validate_Config
 Detect_Bin_Paths
+Setup_Unattended
 Sanity_Check
 Apply_Resource_Limits
 
@@ -1131,6 +1536,7 @@ Apply_Resource_Limits
 if [ -n "$EXPORT_VARS" ] || [ "$DRY_RUN" = "true" ]; then
 	Print_Header "Exporting global variables..."
 	CURRENT_STEP="exporting global variables"
+	# shellcheck disable=SC2086  # word splitting is the point here
 	for CURRENT_EXPORT in ${EXPORT_VARS}; do
 		cecho "[INFO] Exporting: ${CURRENT_EXPORT}" cyan
 		export "${CURRENT_EXPORT?}"
@@ -1143,20 +1549,8 @@ fi
 
 if [ "$DRY_RUN" = "true" ]; then
 	echo
-	cecho "╔════════════════════════════════════════════════════════════════╗" boldcyan
-	cecho "║                         DRY-RUN MODE                           ║" boldcyan
-	cecho "║            No changes will be made to the system               ║" boldcyan
-	cecho "╚════════════════════════════════════════════════════════════════╝" boldcyan
+	Print_Header "DRY-RUN MODE: no changes will be made" boldcyan
 	echo
-fi
-
-# APT_OPTS is "-y -s" in dry-run (simulate + non-interactive), "-y" unattended, "" interactive
-if [ "$DRY_RUN" = "true" ]; then
-	APT_OPTS="-y -s"  # aptitude can prompt even with -s; -y is required
-elif [ "$INTERACTIVE" = "false" ]; then
-	APT_OPTS="-y"
-else
-	APT_OPTS=""
 fi
 
 if [ "$ENABLE_HOOKS" = "true" ]; then
@@ -1167,164 +1561,37 @@ else
 	cecho "[INFO] Running hook scripts disabled." cyan
 fi
 
-# Snapshot before either upgrade path so 'kernel' firmware mode can tell whether
-# this run installed a kernel.
-KERNEL_UPDATED=false
 if [ "$ENABLE_FIRMWARE_UPDATE" = "kernel" ]; then
-	CURRENT_STEP="recording installed kernel packages"
-	KERNEL_STATE_PRE="$(Kernel_Package_State)"
+	Load_Kernel_Baseline
 fi
 
 if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Simulating dist upgrade..."
-	else
-		Print_Header "Distribution upgrade mode..."
-	fi
-	if [ "$DRY_RUN" = "true" ]; then
 		Dist_Upgrade_DryRun
 	else
+		Print_Header "Distribution upgrade mode..."
 		Dist_Upgrade
 	fi
 elif [ "$ENABLE_SYSTEM_UPDATE" = "true" ]; then
-	if [ "$DRY_RUN" = "true" ]; then
-		Print_Header "Simulating system update..."
-	else
-		Print_Header "Checking for updated files..."
-	fi
-	CURRENT_STEP="checking for updated packages"
-	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Downloading latest package lists..." cyan
-		$APTITUDEBIN update || Warn_Handler
-	else
-		$APTITUDEBIN update || Warn_Handler
-	fi
-	if [ "$DRY_RUN" = "true" ]; then
-		Print_Header "Showing available updates..."
-	else
-		Print_Header "Updating files if necessary..."
-	fi
-	CURRENT_STEP="updating the system"
-	if [ "$DRY_RUN" = "true" ]; then
-		# aptitude -s alone can still prompt interactively on some systems; -y and
-		# DEBIAN_FRONTEND=noninteractive together reliably suppress all interaction.
-		# APT_OPTS is "-y -s" in dry-run mode.
-		UPGRADE_OUTPUT=$(DEBIAN_FRONTEND=noninteractive $APTITUDEBIN $APT_OPTS full-upgrade 2>/dev/null) || Bypass_Handler
-		# Parse aptitude's summary line: "N packages upgraded, N newly installed, N to remove..."
-		SUMMARY=$(echo "$UPGRADE_OUTPUT" | grep -E '^[0-9]+ package')
-		UPGRADE_COUNT=$(echo "$SUMMARY" | grep -oE '^[0-9]+' | head -1 || echo "0")
-		INSTALL_COUNT=$(echo "$SUMMARY" | grep -oE '[0-9]+ newly installed' | grep -oE '[0-9]+' || echo "0")
-		REMOVE_COUNT=$(echo "$SUMMARY"  | grep -oE '[0-9]+ to remove'       | grep -oE '[0-9]+' || echo "0")
-		UPGRADE_COUNT=${UPGRADE_COUNT:-0}
-		INSTALL_COUNT=${INSTALL_COUNT:-0}
-		REMOVE_COUNT=${REMOVE_COUNT:-0}
-		if [ "$((UPGRADE_COUNT + INSTALL_COUNT + REMOVE_COUNT))" -gt 0 ]; then
-			cecho "[DRY-RUN] Packages that would be upgraded/installed:" cyan
-			# Strip download/disk size lines and the interactive confirmation prompt
-			echo "$UPGRADE_OUTPUT" | grep -vE '^(Need to get|After this|Do you want)' | head -n 20
-			SHOWN=$((UPGRADE_COUNT + INSTALL_COUNT))
-			if [ "$SHOWN" -gt 20 ]; then
-				cecho "[DRY-RUN] ... and $((SHOWN - 20)) more packages" cyan
-			fi
-			cecho "[DRY-RUN] Summary: $UPGRADE_COUNT to upgrade, $INSTALL_COUNT to install, $REMOVE_COUNT to remove" cyan
-		else
-			cecho "[DRY-RUN] System is already up to date" cyan
-		fi
-	else
-		$APTITUDEBIN $APT_OPTS full-upgrade || Warn_Handler
-	fi
+	System_Update
 else
 	Print_Header "Skipping system update..."
 	cecho "[INFO] System update disabled." cyan
 fi
 
-# Must run here, not down at the firmware block: Kernel_Cleanup purges old
-# kernels in between, and those removals would otherwise read as a kernel change.
-if [ "$ENABLE_FIRMWARE_UPDATE" = "kernel" ]; then
-	CURRENT_STEP="checking whether a kernel was installed"
-	if [ "$DRY_RUN" = "true" ]; then
-		# Nothing was installed, so inspect the simulated upgrade output instead.
-		# Only one of these is populated, depending on which upgrade path ran.
-		# A kernel being removed rather than added also matches here; acceptable
-		# for a preview, since dry-run touches nothing either way.
-		if echo "${UPGRADE_OUTPUT:-}${FULL_UPGRADE_SIM:-}" | grep -q 'linux-image'; then
-			KERNEL_UPDATED=true
-			cecho "[DRY-RUN] Kernel update pending, firmware update would be paired with it" cyan
-		else
-			cecho "[DRY-RUN] No kernel update pending" cyan
-		fi
-	elif [ "$(Kernel_Package_State)" != "$KERNEL_STATE_PRE" ]; then
-		KERNEL_UPDATED=true
-	fi
-fi
-
-if [ "$ENABLE_FLATPAK_UPDATE" = "true" ] && [ -f "$FLATPAKBIN" ]; then
-	if [ "$DRY_RUN" = "true" ]; then
-		Print_Header "Checking flatpak updates..."
-	else
-		Print_Header "Updating flatpak packages..."
-	fi
-	CURRENT_STEP="updating flatpaks"
-	if [ "$DRY_RUN" = "true" ]; then
-		# flatpak has no native dry-run; remote-ls --updates lists pending updates
-		# without downloading or applying anything.
-		cecho "[DRY-RUN] Checking for available Flatpak updates..." cyan
-		FLATPAK_UPDATES=$($FLATPAKBIN remote-ls --updates 2>/dev/null | head -n 10)
-		if [ -n "$FLATPAK_UPDATES" ]; then
-			cecho "[DRY-RUN] Available Flatpak updates:" cyan
-			echo "$FLATPAK_UPDATES" | while read -r line; do
-			cecho "[DRY-RUN]   $line" cyan
-		done
-		UPDATE_COUNT=$($FLATPAKBIN remote-ls --updates 2>/dev/null | wc -l)
-		if [ "$UPDATE_COUNT" -gt 10 ]; then
-			cecho "[DRY-RUN] ... and $((UPDATE_COUNT - 10)) more updates" cyan
-		fi
-	else
-		cecho "[DRY-RUN] No Flatpak updates available" cyan
-		fi
-	elif [ "$INTERACTIVE" = "false" ]; then
-		$FLATPAKBIN update -y || Warn_Handler
-	else
-		$FLATPAKBIN update || Warn_Handler
-	fi
+if [ "$ENABLE_FLATPAK_UPDATE" = "true" ]; then
+	Flatpak_Update
 else
 	Print_Header "Skipping flatpak updates..."
-	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Flatpak updates disabled or not installed" cyan
-	else
-		cecho "[INFO] Flatpak updates disabled or flatpak not installed." cyan
-	fi
+	cecho "[INFO] Flatpak updates disabled or flatpak not installed." cyan
 fi
 
 if [ "$ENABLE_CACHE_CLEAN" = "true" ]; then
-	if [ "$DRY_RUN" = "true" ]; then
-		Print_Header "Checking apt cache size..."
-	else
-		Print_Header "Cleaning out the apt cache..."
-	fi
-	if [ "$DRY_RUN" = "true" ]; then
-		CURRENT_STEP="checking cache size (dry-run)"
-		APT_CACHE_SIZE=$(du -sh /var/cache/apt/archives 2>/dev/null | awk '{print $1}' || echo "unknown")
-		APTITUDE_CACHE_SIZE=$(du -sh /var/cache/aptitude/pkgstates.old 2>/dev/null | awk '{print $1}' || echo "0")
-		cecho "[DRY-RUN] Would clean apt cache (~$APT_CACHE_SIZE)" cyan
-		cecho "[DRY-RUN] Would clean apt-get cache" cyan
-		cecho "[DRY-RUN] Would clean aptitude cache" cyan
-	else
-		CURRENT_STEP="cleaning apt cache"
-		$APTBIN clean || Warn_Handler
-		CURRENT_STEP="cleaning apt-get cache"
-		$APTGETBIN clean || Warn_Handler
-		CURRENT_STEP="cleaning aptitude cache"
-		$APTITUDEBIN clean || Warn_Handler
-		cecho "[INFO] Finished cleaning cache." cyan
-	fi
+	Cache_Clean
 else
 	Print_Header "Skipping cache cleaning..."
-	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Cache cleaning disabled" cyan
-	else
-		cecho "[INFO] Cache cleaning disabled." cyan
-	fi
+	cecho "[INFO] Cache cleaning disabled." cyan
 fi
 
 if [ "$ENABLE_KERNEL_CLEANUP" = "true" ]; then
@@ -1333,50 +1600,13 @@ if [ "$ENABLE_KERNEL_CLEANUP" = "true" ]; then
 	else
 		Print_Header "Purge old kernels & headers..."
 	fi
-	if [ "$DRY_RUN" = "true" ]; then
-		Kernel_Cleanup_DryRun
-	else
-		Kernel_Cleanup
-	fi
+	Kernel_Cleanup
 else
 	Print_Header "Skipping kernel cleanup..."
-	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Kernel cleanup disabled" cyan
-	else
-		cecho "[INFO] Kernel cleanup disabled." cyan
-	fi
+	cecho "[INFO] Kernel cleanup disabled." cyan
 fi
 
-if [ "$ENABLE_FIRMWARE_UPDATE" = "kernel" ] && [ "$KERNEL_UPDATED" = "false" ]; then
-	Print_Header "Skipping firmware updates..."
-	if [ "$ENABLE_SYSTEM_UPDATE" = "false" ] && [ "$ENABLE_DIST_UPGRADE" = "false" ]; then
-		cecho "[INFO] No system update ran, so no kernel change to pair firmware with." cyan
-	else
-		cecho "[INFO] No kernel installed this run, leaving firmware alone." cyan
-	fi
-	cecho "[INFO] Use --update-firmware to update firmware unconditionally." cyan
-elif [ "$ENABLE_FIRMWARE_UPDATE" != "false" ]; then
-	if [ "$DRY_RUN" = "true" ]; then
-		Print_Header "Checking firmware status..."
-	else
-		Print_Header "Updating kernel firmware..."
-	fi
-	if [ "$ENABLE_FIRMWARE_UPDATE" = "kernel" ]; then
-		cecho "[INFO] Kernel installed this run, pairing a firmware update with it." cyan
-	fi
-	if [ "$DRY_RUN" = "true" ]; then
-		Update_Firmware_DryRun
-	else
-		Update_Firmware
-	fi
-else
-	Print_Header "Skipping firmware updates..."
-	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Firmware updates disabled" cyan
-	else
-		cecho "[INFO] Firmware updates disabled." cyan
-	fi
-fi
+Firmware_Section
 
 if [ "$DRY_RUN" = "true" ]; then
 	Print_Header "Dry-run complete..."
