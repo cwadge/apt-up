@@ -33,6 +33,8 @@ ENABLE_FIRMWARE_UPDATE=kernel
 ENABLE_SYSTEM_UPDATE=true
 ENABLE_DIST_UPGRADE=false
 ENABLE_FLATPAK_UPDATE=true
+ENABLE_FLATPAK_CLEANUP=true        # remove unused runtimes after the Flatpak update
+FLATPAK_CLEANUP_WITH_USER_APPS=false
 ENABLE_KERNEL_CLEANUP=true
 ENABLE_CACHE_CLEAN=true
 ENABLE_HOOKS=true
@@ -212,7 +214,8 @@ Options:
   --no-firmware        Skip firmware updates
   --no-update-system   Skip system package updates
   --no-dist-upgrade    Skip distribution upgrade
-  --no-flatpak         Skip Flatpak updates
+  --no-flatpak         Skip Flatpak updates (and Flatpak cleanup)
+  --no-flatpak-cleanup Skip removing unused Flatpak runtimes
   --no-kernel-cleanup  Skip removal of old kernels
   --no-cache-clean     Skip cleaning package caches
   --no-hooks           Skip running hook scripts
@@ -223,6 +226,7 @@ Options:
   --update-system      Update system packages
   --dist-upgrade       Perform distribution upgrade (uses apt instead of aptitude)
   --update-flatpak     Perform Flatpak updates
+  --flatpak-cleanup    Remove unused Flatpak runtimes after updating
   --kernel-cleanup     Remove old kernels and headers
   --cache-clean        Clean the apt package cache
   --run-hooks          Run scripts in hook directories
@@ -261,6 +265,7 @@ Parse_Arguments() {
 			"--no-update-system") CLI_SET[ENABLE_SYSTEM_UPDATE]=false ;;
 			"--no-dist-upgrade") CLI_SET[ENABLE_DIST_UPGRADE]=false ;;
 			"--no-flatpak") CLI_SET[ENABLE_FLATPAK_UPDATE]=false ;;
+			"--no-flatpak-cleanup") CLI_SET[ENABLE_FLATPAK_CLEANUP]=false ;;
 			"--no-kernel-cleanup") CLI_SET[ENABLE_KERNEL_CLEANUP]=false ;;
 			"--no-cache-clean") CLI_SET[ENABLE_CACHE_CLEAN]=false ;;
 			"--no-hooks") CLI_SET[ENABLE_HOOKS]=false ;;
@@ -270,6 +275,7 @@ Parse_Arguments() {
 			"--update-system") CLI_SET[ENABLE_SYSTEM_UPDATE]=true ;;
 			"--dist-upgrade") CLI_SET[ENABLE_DIST_UPGRADE]=true ;;
 			"--update-flatpak") CLI_SET[ENABLE_FLATPAK_UPDATE]=true ;;
+			"--flatpak-cleanup") CLI_SET[ENABLE_FLATPAK_CLEANUP]=true ;;
 			"--kernel-cleanup") CLI_SET[ENABLE_KERNEL_CLEANUP]=true ;;
 			"--cache-clean") CLI_SET[ENABLE_CACHE_CLEAN]=true ;;
 			"--run-hooks") CLI_SET[ENABLE_HOOKS]=true ;;
@@ -384,6 +390,14 @@ ENABLE_SYSTEM_UPDATE=true
 			     # Point your apt sources at the new release first
 			     # Uses 'apt full-upgrade' instead of 'aptitude full-upgrade'
 ENABLE_FLATPAK_UPDATE=true
+# After updating Flatpaks, remove runtimes and extensions in the system
+# installation that no installed app uses anymore ('flatpak uninstall --unused').
+ENABLE_FLATPAK_CLEANUP=true
+# Apps installed per-user (flatpak install --user) can use system runtimes, and
+# Flatpak can't see that when apt-up runs as root. So if any user has per-user
+# Flatpak apps, unattended runs only list unused runtimes instead of removing
+# them, and interactive runs ask first. Set to true to remove them anyway.
+FLATPAK_CLEANUP_WITH_USER_APPS=false
 ENABLE_KERNEL_CLEANUP=true
 ENABLE_CACHE_CLEAN=true
 ENABLE_HOOKS=true
@@ -1427,6 +1441,94 @@ Flatpak_Update ()
 	fi
 }
 
+# Unused refs in the system installation, one "ID BRANCH" per line. flatpak
+# has no dry-run, but answering "n" to its confirmation prompt lists what
+# --unused would remove and changes nothing.
+Flatpak_Unused_List ()
+{
+	local out
+	out=$(printf 'n\n' | "$FLATPAKBIN" uninstall --unused --system 2>&1) || true
+	printf '%s\n' "$out" | awk '
+		/^[[:space:]]*[0-9]+\.[[:space:]]/ {
+			line = $0
+			sub(/^[[:space:]]*[0-9]+\.[[:space:]]*/, "", line)
+			gsub(/[[:space:]]+/, " ", line)
+			sub(/ [a-z]$/, "", line)    # trailing operation code ("r")
+			print line
+		}'
+}
+
+# Users other than root with apps in a per-user Flatpak installation. Those
+# apps can use system runtimes, and Flatpak only checks the current user's
+# (root's) installation when deciding what is unused.
+Flatpak_User_App_Owners ()
+{
+	local user uid home
+	while IFS=: read -r user _ uid _ _ home _; do
+		if [ "$uid" = "0" ] || [ -z "$home" ] || [ ! -d "$home/.local/share/flatpak/app" ]; then
+			continue
+		fi
+		if [ -n "$(find "$home/.local/share/flatpak/app" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+			printf '%s\n' "$user"
+		fi
+	done < <(getent passwd 2>/dev/null || true)
+}
+
+Flatpak_Cleanup ()
+{
+	CURRENT_STEP="removing unused Flatpak runtimes"
+	local prefix="[INFO]" ref
+	local -a unused=() owners=()
+	if [ "$DRY_RUN" = "true" ]; then
+		prefix="[DRY-RUN]"
+	fi
+
+	mapfile -t unused < <(Flatpak_Unused_List)
+	if [ "${#unused[@]}" -eq 0 ]; then
+		cecho "$prefix No unused Flatpak runtimes." cyan
+		return 0
+	fi
+	mapfile -t owners < <(Flatpak_User_App_Owners)
+
+	cecho "$prefix Unused Flatpak runtimes and extensions in the system installation:" cyan
+	for ref in "${unused[@]}"; do
+		cecho "$prefix   - $ref" cyan
+	done
+	if [ "${#owners[@]}" -gt 0 ]; then
+		cecho "[WARNING] These users have per-user Flatpak apps: ${owners[*]}" boldyellow
+		cecho "          Flatpak can't see which system runtimes those apps use when run as root," boldyellow
+		cecho "          so some of the runtimes above may still be needed." boldyellow
+	fi
+
+	if [ "$DRY_RUN" = "true" ]; then
+		if [ "${#owners[@]}" -gt 0 ] && [ "$INTERACTIVE" = "false" ] && [ "$FLATPAK_CLEANUP_WITH_USER_APPS" != "true" ]; then
+			cecho "[DRY-RUN] An unattended run would leave them in place (FLATPAK_CLEANUP_WITH_USER_APPS=false)" cyan
+		elif [ "${#owners[@]}" -gt 0 ] && [ "$INTERACTIVE" = "true" ]; then
+			cecho "[DRY-RUN] Would ask before removing them" cyan
+		else
+			cecho "[DRY-RUN] Would remove them with: flatpak uninstall --unused --system" cyan
+		fi
+		return 0
+	fi
+
+	if [ "${#owners[@]}" -gt 0 ] && [ "$FLATPAK_CLEANUP_WITH_USER_APPS" != "true" ]; then
+		if [ "$INTERACTIVE" = "true" ]; then
+			Ask "==> Remove them anyway? [y/N] "
+			case "$REPLY" in
+				[yY]|[yY][eE][sS]) ;;
+				*) cecho "[INFO] Unused Flatpak runtimes left in place." cyan; return 0 ;;
+			esac
+		else
+			cecho "[INFO] Left in place in unattended runs (set FLATPAK_CLEANUP_WITH_USER_APPS=true to remove them)." cyan
+			cecho "[INFO] To remove them by hand once you've checked: flatpak uninstall --unused --system" cyan
+			return 0
+		fi
+	fi
+
+	cecho "[INFO] Removing ${#unused[@]} unused Flatpak ref(s)..." cyan
+	"$FLATPAKBIN" uninstall --unused --system -y --noninteractive || Warn_Handler
+}
+
 Cache_Clean ()
 {
 	local apt_cache_size
@@ -1582,6 +1684,14 @@ fi
 
 if [ "$ENABLE_FLATPAK_UPDATE" = "true" ]; then
 	Flatpak_Update
+	if [ "$ENABLE_FLATPAK_CLEANUP" = "true" ]; then
+		if [ "$DRY_RUN" = "true" ]; then
+			Print_Header "Checking unused Flatpak runtimes..."
+		else
+			Print_Header "Removing unused Flatpak runtimes..."
+		fi
+		Flatpak_Cleanup
+	fi
 else
 	Print_Header "Skipping flatpak updates..."
 	cecho "[INFO] Flatpak updates disabled or flatpak not installed." cyan

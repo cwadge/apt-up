@@ -2,7 +2,7 @@
 
 A comprehensive update script for Debian-based systems, designed to streamline system maintenance.
 It can be run as an interactive one-shot, or unattended from cron with a config file, hooks, and logging.
-**apt-up** handles kernel firmware updates, system package upgrades, Flatpak updates, old kernel & header cleanup, and cache management.
+**apt-up** handles kernel firmware updates, system package upgrades, Flatpak updates and cleanup, old kernel & header cleanup, and cache management.
 Built with flexibility and extensibility in mind, it supports colored output, interactive and non-interactive modes, custom pre/post/failure hooks, a full dry-run mode, and detailed logging.
 
 ## Features
@@ -14,7 +14,7 @@ Built with flexibility and extensibility in mind, it supports colored output, in
 
 - **Dry-Run Mode:** Preview all changes without modifying the system.
 
-- **Flatpak Support:** Updates Flatpak apps if installed.
+- **Flatpak Support:** Updates Flatpak apps if installed, then removes runtimes no app uses anymore. It's careful about per-user installs, whose runtime use Flatpak can't see from root.
 
 - **Kernel Cleanup:** Removes outdated kernels and their headers, always keeping the running kernel plus a fallback.
 
@@ -93,7 +93,8 @@ sudo apt-up --no-interactive
 --no-firmware        Skip firmware updates
 --no-update-system   Skip system package updates
 --no-dist-upgrade    Skip distribution upgrade
---no-flatpak         Skip Flatpak updates
+--no-flatpak         Skip Flatpak updates (and Flatpak cleanup)
+--no-flatpak-cleanup Skip removing unused Flatpak runtimes
 --no-kernel-cleanup  Skip removal of old kernels
 --no-cache-clean     Skip cleaning package caches
 --no-hooks           Skip running hook scripts
@@ -104,6 +105,7 @@ sudo apt-up --no-interactive
 --update-system      Update system packages
 --dist-upgrade       Perform distribution upgrade (uses apt instead of aptitude)
 --update-flatpak     Perform Flatpak updates
+--flatpak-cleanup    Remove unused Flatpak runtimes after updating
 --kernel-cleanup     Remove old kernels and headers
 --cache-clean        Clean the apt package cache
 --run-hooks          Run scripts in hook directories
@@ -147,6 +149,7 @@ installed outside apt-up (e.g. by unattended-upgrades or a manual `apt install`)
 With `--no-interactive` (or `INTERACTIVE=false` in the config), apt-up:
 
 - answers package manager prompts automatically, and keeps your existing config files when a package ships a new version of one (`--force-confdef --force-confold`);
+- lists unused Flatpak runtimes instead of removing them if any user has per-user Flatpak apps (see [Flatpak Cleanup](#flatpak-cleanup));
 - runs at reduced CPU and I/O priority (`NICE_LEVEL`, `IONICE_CLASS`, `IONICE_LEVEL`);
 - prints plain text without color codes when output isn't a terminal, so cron mail and logs stay readable;
 - refuses to start if another apt-up run is already in progress.
@@ -156,6 +159,17 @@ Example `/etc/cron.d/apt-up`, running nightly at 4:30:
 30 4 * * * root /usr/local/sbin/apt-up --no-interactive
 ```
 Set `ENABLE_LOGGING=true` in the config to also keep a log at `/var/log/apt-up.log`. Failure hooks (see [Hooks](#hooks)) are a good place to send yourself a notification when an unattended run fails.
+
+## Flatpak Cleanup
+
+After updating Flatpaks, apt-up removes runtimes and extensions in the system installation that no installed app uses anymore (`flatpak uninstall --unused --system`). Old runtime branches pile up as apps move to newer ones, and they're often hundreds of MB each.
+
+There's one catch: apps installed per-user (`flatpak install --user`) can use runtimes from the system installation, and Flatpak only checks the current user's apps when deciding what's unused. apt-up runs as root, so it can't see what your per-user apps need. So when any user on the machine has per-user Flatpak apps:
+
+- interactive runs list the unused runtimes and ask before removing them (default: no);
+- unattended runs list them and leave them in place, with the command to remove them yourself once you've checked.
+
+Set `FLATPAK_CLEANUP_WITH_USER_APPS=true` to remove them anyway, or `ENABLE_FLATPAK_CLEANUP=false` (or `--no-flatpak-cleanup`) to turn the cleanup off. Per-user installations themselves are never touched, and app data in `~/.var/app` is never deleted. On the common setup, where Flatpaks are installed system-wide, the cleanup just runs.
 
 ## Firmware
 
@@ -199,6 +213,7 @@ Preview all changes before committing to them with `--dry-run`. This mode shows 
 
 - **System Updates:** Downloads package lists, then shows what would be upgraded (using `aptitude -s`)
 - **Flatpak Updates:** Shows available Flatpak updates (using `flatpak remote-ls --updates`)
+- **Flatpak Cleanup:** Lists unused runtimes that would be removed, and whether an unattended run would leave them in place
 - **Firmware:** Compares the installed firmware against the upstream repository without downloading it (in the default `kernel` mode, when a kernel is pending or was installed since the last sync)
 - **Kernel Cleanup:** Lists old kernels and headers that would be removed with size estimates
 - **Cache Cleaning:** Shows the current cache size that would be freed
@@ -297,6 +312,13 @@ The following packages will be upgraded:
 ╚════════════════════════════════════════════════════════════════╝
 [DRY-RUN] Checking for available Flatpak updates...
 [DRY-RUN] No Flatpak updates available
+╔════════════════════════════════════════════════════════════════╗
+║              Checking unused Flatpak runtimes...               ║
+╚════════════════════════════════════════════════════════════════╝
+[DRY-RUN] Unused Flatpak runtimes and extensions in the system installation:
+[DRY-RUN]   - org.freedesktop.Platform 23.08
+[DRY-RUN]   - org.freedesktop.Platform.GL.default 23.08
+[DRY-RUN] Would remove them with: flatpak uninstall --unused --system
 ╔════════════════════════════════════════════════════════════════╗
 ║                   Checking apt cache size...                   ║
 ╚════════════════════════════════════════════════════════════════╝
@@ -432,6 +454,10 @@ The following packages will be upgraded:
 Looking for updates…
 
 Nothing to do.
+╔════════════════════════════════════════════════════════════════╗
+║              Removing unused Flatpak runtimes...               ║
+╚════════════════════════════════════════════════════════════════╝
+[INFO] No unused Flatpak runtimes.
 ╔════════════════════════════════════════════════════════════════╗
 ║                 Cleaning out the apt cache...                  ║
 ╚════════════════════════════════════════════════════════════════╝
