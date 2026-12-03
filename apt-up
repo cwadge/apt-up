@@ -1447,6 +1447,7 @@ Release_Others ()
 #   RELEASE_MIXED_ORIGIN  the origin whose archives disagree, for 'mixed'
 #   RELEASE_MISMATCH      for 'inconsistent': which half of a Mint release moved
 #   RELEASE_DERIV_MAJOR_FROM, RELEASE_DERIV_MAJOR_TO  Mint series, when known
+#   RELEASE_DERIV_VERSION_TO  Mint version apt targets (22.3), when known
 Classify_Release ()
 {
 	local -a base=() deriv=()
@@ -1459,6 +1460,7 @@ Classify_Release ()
 	RELEASE_MISMATCH=""
 	RELEASE_DERIV_MAJOR_FROM=""
 	RELEASE_DERIV_MAJOR_TO=""
+	RELEASE_DERIV_VERSION_TO=""
 	if [ -z "$RELEASE_ORIGIN" ]; then
 		return 0
 	fi
@@ -1490,6 +1492,7 @@ Classify_Release ()
 			# the series: a new series must come with a new base and vice versa,
 			# or the two halves of the sources were edited separately.
 			to_v=$(Release_Target_Version "$RELEASE_DERIV_ORIGIN" "${deriv[0]}")
+			RELEASE_DERIV_VERSION_TO="$to_v"
 			RELEASE_DERIV_MAJOR_FROM="${RELEASE_DERIV_VERSION%%.*}"
 			RELEASE_DERIV_MAJOR_TO="${to_v%%.*}"
 			case "$RELEASE_DERIV_MAJOR_FROM:$RELEASE_DERIV_MAJOR_TO" in
@@ -1590,7 +1593,7 @@ Release_Guard ()
 		inconsistent)
 			STOP_REASON="$RELEASE_MISMATCH"
 			cecho "[ERROR] ${RELEASE_MISMATCH^}." red
-			cecho "        A new Mint series moves both; point both at the new release, then use: apt-up --dist-upgrade" red
+			cecho "        A change of Mint series moves both; point both at the new release, then use: apt-up --dist-upgrade" red
 			RELEASE_GUARD_TRIPPED=true
 			;;
 	esac
@@ -1831,19 +1834,26 @@ Release_Space_Check ()
 }
 
 # Supported paths: Debian one release at a time; Ubuntu (and Mint's Ubuntu
-# base) to the next release, or from an LTS to the next LTS. Stops on anything
-# else. Silent when a version isn't known (Debian testing has none).
+# base) to the next release, or from an LTS to the next LTS; Mint forward
+# only, one series at a time. Stops on anything else. Silent when a version
+# isn't known (Debian testing has none).
 Release_Path_Check ()
 {
 	local from="$RELEASE_BASE_VERSION" to fy fm ty tm from_n to_n next_n lts_n based=""
 	if [ -n "$RELEASE_DERIV_MAJOR_TO" ]; then
-		if [ "$RELEASE_DERIV_MAJOR_TO" -lt "$RELEASE_DERIV_MAJOR_FROM" ]; then
+		if [ -n "$RELEASE_DERIV_VERSION" ] && "$DPKGBIN" --compare-versions "$RELEASE_DERIV_VERSION_TO" lt "$RELEASE_DERIV_VERSION"; then
+			Preflight_Stop "apt targets Linux Mint $RELEASE_DERIV_VERSION_TO, older than the installed $RELEASE_DERIV_VERSION; releases can't be downgraded."
+			return 0
+		elif [ "$RELEASE_DERIV_MAJOR_TO" -lt "$RELEASE_DERIV_MAJOR_FROM" ]; then
 			Preflight_Stop "apt targets Linux Mint $RELEASE_DERIV_MAJOR_TO, older than the installed $RELEASE_DERIV_VERSION; releases can't be downgraded."
 			return 0
 		elif [ "$RELEASE_DERIV_MAJOR_TO" -gt "$((RELEASE_DERIV_MAJOR_FROM + 1))" ]; then
 			Preflight_Stop "Linux Mint upgrades one series at a time: $RELEASE_DERIV_MAJOR_FROM → $((RELEASE_DERIV_MAJOR_FROM + 1)) first, not straight to $RELEASE_DERIV_MAJOR_TO."
 			return 0
 		fi
+	fi
+	if [ "$RELEASE_BASE_CHANGED" != "true" ]; then
+		return 0
 	fi
 	to=$(Release_Target_Version "$RELEASE_ORIGIN" "$RELEASE_TARGET")
 	if [ -z "$from" ] || [ -z "$to" ]; then
@@ -1950,7 +1960,7 @@ Release_Preflight ()
 				;;
 			inconsistent)
 				Preflight_Stop "${RELEASE_MISMATCH^}." \
-					"A new Mint series moves both: point the Mint and $RELEASE_ORIGIN entries at the same new release."
+					"A change of Mint series moves both: point the Mint and $RELEASE_ORIGIN entries at the same new release."
 				return 0
 				;;
 			same)
@@ -1968,11 +1978,9 @@ Release_Preflight ()
 				;;
 		esac
 		cecho "$prefix Release:  $RELEASE_NAME → $(Release_Label "$RELEASE_TARGET_KEY")" cyan
-		if [ "$RELEASE_BASE_CHANGED" = "true" ]; then
-			Release_Path_Check
-			if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
-				return 0
-			fi
+		Release_Path_Check
+		if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
+			return 0
 		fi
 	fi
 
