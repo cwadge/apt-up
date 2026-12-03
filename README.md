@@ -197,6 +197,12 @@ While firmware updates are disabled, apt-up warns on each run if a previously in
 
 **Note:** apt-up replaces `/lib/firmware/updates` as a whole on every sync, so don't keep your own firmware overrides there.
 
+### Leftovers from the old layout
+
+Older versions of apt-up copied the whole linux-firmware checkout straight into `/lib/firmware`, docs and sources included. Moving to `/lib/firmware/updates` removed the copies the new tree overrides, but not the rest: the checkout's own files, and firmware upstream has since dropped. Some of those stale plain files would outrank packaged firmware of the same name, since distros now ship it `.zst`-compressed and the kernel tries plain names first.
+
+apt-up recognizes these by the checkout's `copy-firmware.sh` sitting in `/lib/firmware`, which no package installs there. It moves out the files that provably came from linux-firmware (listed by the git checkout or by the `WHENCE` file the old copy left behind) and that no package owns. They go to `/var/backups/apt-up/firmware-legacy-<timestamp>/` rather than being deleted. Anything else unowned in `/lib/firmware`, such as firmware you installed by hand, is left alone and counted. This happens once, after a normal firmware sync or on `--purge-firmware`, and `--dry-run` previews it.
+
 ## Kernel Cleanup
 
 apt-up keeps:
@@ -621,7 +627,7 @@ apt-up --dry-run --dist-upgrade --no-interactive --no-hooks \
 | `/var/cache/linux-firmware/` | Shallow linux-firmware git clone |
 | `/lib/firmware/updates/` | Installed upstream firmware (managed by apt-up) |
 | `/var/lib/apt-up/` | State: installed firmware commit, kernels at last firmware sync, unfinished release upgrade |
-| `/var/backups/apt-up/` | Archived configs: anything apt-up replaces or purges, under its original path plus a timestamp (root-only) |
+| `/var/backups/apt-up/` | Archived configs (anything apt-up replaces or purges, under its original path plus a timestamp) and firmware left by the old layout (root-only) |
 | `/var/log/apt-up.log` | Log file (when `ENABLE_LOGGING=true`) |
 | `/run/apt-up.lock` | Run lock |
 

@@ -932,6 +932,91 @@ Firmware_Packages ()
 		| LC_ALL=C sort -u
 }
 
+# Paths under FIRMWARE_ROOT owned by distro firmware packages, sorted.
+Firmware_Owned_Paths ()
+{
+	local -a fw_pkgs=()
+	mapfile -t fw_pkgs < <(Firmware_Packages)
+	if [ "${#fw_pkgs[@]}" -gt 0 ]; then
+		{ "$DPKGQUERYBIN" -L "${fw_pkgs[@]}" 2>/dev/null || true; } \
+			| sed -En "s#^(/usr)?/lib/firmware/#${FIRMWARE_ROOT}/#p"
+	fi | LC_ALL=C sort -u
+}
+
+# The old layout copied a whole linux-firmware checkout into FIRMWARE_ROOT
+# (docs, scripts and sources included), and the migration below only removes
+# copies the new tree shadows. This moves out the rest: unowned files that
+# provably came from linux-firmware, being tracked in the git checkout or named
+# in the WHENCE the old copy left behind. Stale plain copies would otherwise
+# outrank packaged .zst firmware of the same name. Anything else unowned (say,
+# hand-installed firmware) stays put. Files are moved, not deleted, under
+# BACKUP_DIR, so a device that turns out to need one can be restored.
+Firmware_Archive_Leftovers ()
+{
+	local owned known unowned leftovers count other_count bytes dest path rel dir
+	# The checkout's own script at the top of FIRMWARE_ROOT is the old layout's
+	# fingerprint; no package installs it there.
+	if [ ! -f "$FIRMWARE_ROOT/copy-firmware.sh" ] \
+		|| "$DPKGQUERYBIN" -S "$FIRMWARE_ROOT/copy-firmware.sh" >/dev/null 2>&1; then
+		return 0
+	fi
+	CURRENT_STEP="archiving firmware left over from the old layout"
+	owned=$(mktemp)
+	known=$(mktemp)
+	unowned=$(mktemp)
+	leftovers=$(mktemp)
+	Firmware_Owned_Paths > "$owned"
+	{
+		if [ -x "$GITBIN" ] && [ -d "$FIRMWARE_CACHE_DIR/.git" ]; then
+			"$GITBIN" -C "$FIRMWARE_CACHE_DIR" -c core.quotePath=false ls-files 2>/dev/null || true
+		fi
+		# The fingerprint and the file list themselves, even without git.
+		printf '%s\n' copy-firmware.sh WHENCE
+		if [ -f "$FIRMWARE_ROOT/WHENCE" ]; then
+			awk '/^(File|RawFile|Link):/ {
+				sub(/^[A-Za-z]+:[ \t]*/, ""); sub(/[ \t]+->.*/, ""); gsub(/"/, ""); print
+			}' "$FIRMWARE_ROOT/WHENCE"
+		fi
+	} | sed "s#^#$FIRMWARE_ROOT/#" | LC_ALL=C sort -u > "$known"
+	find "$FIRMWARE_ROOT" \( -path "$FIRMWARE_DEST" -o -path "$FIRMWARE_ROOT/.apt-up-*" \) -prune \
+		-o \( -type f -o -type l \) -print 2>/dev/null | LC_ALL=C sort -u \
+		| LC_ALL=C comm -23 - "$owned" > "$unowned"
+	LC_ALL=C comm -12 "$unowned" "$known" > "$leftovers"
+	count=$(wc -l < "$leftovers")
+	other_count=$(LC_ALL=C comm -23 "$unowned" "$known" | wc -l)
+
+	if [ "$count" -gt 0 ]; then
+		bytes=$(tr '\n' '\0' < "$leftovers" | xargs -0 stat -c %s 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would move $count files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to $BACKUP_DIR" cyan
+		else
+			dest="$BACKUP_DIR/firmware-legacy-$(date '+%Y%m%d-%H%M%S')"
+			mkdir -p "$BACKUP_DIR"
+			chmod 700 "$BACKUP_DIR"
+			while IFS= read -r path; do
+				rel="${path#"$FIRMWARE_ROOT"/}"
+				mkdir -p "$dest/$(dirname "$rel")"
+				mv -f "$path" "$dest/$rel"
+			done < "$leftovers"
+			# Remove directories the move emptied, deepest first; never one a
+			# package owns.
+			sed 's#/[^/]*$##' "$leftovers" | LC_ALL=C sort -ru | while IFS= read -r dir; do
+				while [ "${dir#"$FIRMWARE_ROOT"/}" != "$dir" ] && ! grep -qxF "$dir" "$owned"; do
+					rmdir "$dir" 2>/dev/null || break
+					dir="${dir%/*}"
+				done
+			done
+			cecho "[INFO] Moved $count files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to:" cyan
+			cecho "[INFO]   $dest" cyan
+			cecho "[INFO] Packaged firmware and $FIRMWARE_DEST cover what's in use; delete that directory once you're satisfied." cyan
+		fi
+	fi
+	if [ "$other_count" -gt 0 ]; then
+		cecho "[INFO] $other_count other unowned files in $FIRMWARE_ROOT don't come from linux-firmware as far as apt-up can tell; left alone." cyan
+	fi
+	rm -f "$owned" "$known" "$unowned" "$leftovers"
+}
+
 # One-time move away from the old layout, where git firmware was copied straight
 # into /lib/firmware over dpkg-owned files. Runs after the new tree is live.
 Firmware_Migrate_Legacy ()
@@ -1117,6 +1202,7 @@ Purge_Firmware ()
 	fi
 	if [ "$DRY_RUN" = "true" ]; then
 		cecho "[DRY-RUN] Would remove $FIRMWARE_DEST and update initramfs for all kernels" cyan
+		Firmware_Archive_Leftovers
 		return 0
 	fi
 	if [ "$INTERACTIVE" = "true" ]; then
@@ -1129,6 +1215,9 @@ Purge_Firmware ()
 	rm -rf "$FIRMWARE_DEST"
 	rm -f "$FIRMWARE_STAMP" "$KERNEL_BASELINE_FILE"
 	cecho "[INFO] Removed $FIRMWARE_DEST." cyan
+	# Stale plain copies from the old layout would outrank the packaged
+	# (often .zst) firmware being fallen back to.
+	Firmware_Archive_Leftovers
 	CURRENT_STEP="updating initramfs after removing firmware"
 	Regenerate_Initramfs || Error_Handler
 	if [ -d "$FIRMWARE_CACHE_DIR" ]; then
@@ -2481,6 +2570,15 @@ Cache_Clean ()
 }
 
 Firmware_Section ()
+{
+	Firmware_Update_Section
+	# Old-layout debris only goes once apt-up's own tree is in place.
+	if [ -f "$FIRMWARE_STAMP" ] && [ -d "$FIRMWARE_DEST" ]; then
+		Firmware_Archive_Leftovers
+	fi
+}
+
+Firmware_Update_Section ()
 {
 	local reason="" new_kernels=""
 	CURRENT_STEP="deciding whether to update firmware"
