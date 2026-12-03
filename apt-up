@@ -953,7 +953,7 @@ Firmware_Owned_Paths ()
 # BACKUP_DIR, so a device that turns out to need one can be restored.
 Firmware_Archive_Leftovers ()
 {
-	local owned known unowned leftovers count other_count bytes dest path rel dir
+	local owned known unowned leftovers count other_count bytes files dest="" path rel dir
 	# The checkout's own script at the top of FIRMWARE_ROOT is the old layout's
 	# fingerprint; no package installs it there.
 	if [ ! -f "$FIRMWARE_ROOT/copy-firmware.sh" ] \
@@ -987,8 +987,12 @@ Firmware_Archive_Leftovers ()
 
 	if [ "$count" -gt 0 ]; then
 		bytes=$(tr '\n' '\0' < "$leftovers" | xargs -0 stat -c %s 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+		files="files"
+		if [ "$count" -eq 1 ]; then
+			files="file"
+		fi
 		if [ "$DRY_RUN" = "true" ]; then
-			cecho "[DRY-RUN] Would move $count files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to $BACKUP_DIR" cyan
+			cecho "[DRY-RUN] Would move $count $files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to $BACKUP_DIR" cyan
 		else
 			dest="$BACKUP_DIR/firmware-legacy-$(date '+%Y%m%d-%H%M%S')"
 			mkdir -p "$BACKUP_DIR"
@@ -1006,13 +1010,20 @@ Firmware_Archive_Leftovers ()
 					dir="${dir%/*}"
 				done
 			done
-			cecho "[INFO] Moved $count files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to:" cyan
+			cecho "[INFO] Moved $count $files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to:" cyan
 			cecho "[INFO]   $dest" cyan
 			cecho "[INFO] Packaged firmware and $FIRMWARE_DEST cover what's in use; delete that directory once you're satisfied." cyan
 		fi
 	fi
 	if [ "$other_count" -gt 0 ]; then
-		cecho "[INFO] $other_count other unowned files in $FIRMWARE_ROOT don't come from linux-firmware as far as apt-up can tell; left alone." cyan
+		# This runs once, so keep a record of what stayed for a later look.
+		if [ "$DRY_RUN" != "true" ] && [ -n "$dest" ]; then
+			LC_ALL=C comm -23 "$unowned" "$known" > "$dest/left-in-place.txt"
+			cecho "[INFO] $other_count other unowned files in $FIRMWARE_ROOT don't come from linux-firmware as far as apt-up can tell; left alone, listed in:" cyan
+			cecho "[INFO]   $dest/left-in-place.txt" cyan
+		else
+			cecho "[INFO] $other_count other unowned files in $FIRMWARE_ROOT don't come from linux-firmware as far as apt-up can tell; left alone." cyan
+		fi
 	fi
 	rm -f "$owned" "$known" "$unowned" "$leftovers"
 }
