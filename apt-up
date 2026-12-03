@@ -70,6 +70,7 @@ KERNEL_BASELINE_FILE="$STATE_DIR/kernels.synced"  # kernel packages at last firm
 RELEASE_UPGRADE_STATE="$STATE_DIR/release-upgrade.pending"  # "from to" while a release
                                                   # upgrade is unfinished; mtime = start
 LOCK_FILE="/run/apt-up.lock"
+BACKUP_DIR="/var/backups/apt-up"                  # archived configs, mirroring their paths
 
 ## BINARIES ##
 # Leave blank for auto-detection:
@@ -230,6 +231,39 @@ Ask ()
 	read -r -p "$1" REPLY || REPLY=""
 }
 
+## BACKUPS ##
+# Any config apt-up replaces or deletes is archived first, under BACKUP_DIR
+# with its original path plus a timestamp:
+#   /etc/apt-up.conf -> /var/backups/apt-up/etc/apt-up.conf.20261203-092800
+# Copies keep mode, ownership and timestamps. The tree is root-only, since
+# configs can hold secrets. Prints the archive path.
+Archive_Config ()
+{
+	local src="$1" dest
+	dest="${BACKUP_DIR}${src}.$(date '+%Y%m%d-%H%M%S')"
+	mkdir -p "$BACKUP_DIR"
+	chmod 700 "$BACKUP_DIR"
+	mkdir -p "${dest%/*}"
+	cp -a "$src" "$dest"
+	printf '%s\n' "$dest"
+}
+
+# Archives the config files (conffiles) of packages about to be purged.
+Archive_Conffiles ()
+{
+	local path archived=0
+	# shellcheck disable=SC2016
+	while IFS= read -r path; do
+		if [ -f "$path" ]; then
+			Archive_Config "$path" >/dev/null
+			archived=$((archived + 1))
+		fi
+	done < <({ "$DPKGQUERYBIN" -W -f='${Conffiles}\n' "$@" 2>/dev/null || true; } | awk '$1 ~ /^\// { print $1 }')
+	if [ "$archived" -gt 0 ]; then
+		cecho "[INFO] Archived $archived config file(s) under $BACKUP_DIR before purging." cyan
+	fi
+}
+
 Show_Help() {
 	cat << EOF
 apt-up - Comprehensive update script for Debian-based systems
@@ -273,7 +307,7 @@ Maintenance actions (run instead of an update):
   --install            Create the config file, hook directories and sample hook
                        where missing. Never overwrites anything that exists.
   --reset-config       Restore $CONFIG_FILE to defaults. The current file is
-                       backed up alongside it first; hooks are not touched.
+                       archived under $BACKUP_DIR first; hooks are not touched.
   --purge-firmware     Remove the git firmware tree from $FIRMWARE_DEST and
                        fall back to distro-packaged firmware.
 
@@ -492,6 +526,10 @@ Sample_Hook_Text() {
 # Dry-run awareness:
 #   apt-up exports IS_DRY_RUN=true when run with --dry-run.
 #   Check it here to skip side effects during dry runs.
+#
+# Release upgrades:
+#   apt-up exports IS_DIST_UPGRADE=true when run with --dist-upgrade, e.g. to
+#   take a system snapshot (timeshift --create, btrfs, zfs) only then.
 
 if [ "${IS_DRY_RUN:-false}" = "true" ]; then
 	echo "[DRY-RUN] 00-example: would perform pre-update actions"
@@ -560,16 +598,15 @@ Reset_Config() {
 			*) cecho "[INFO] Reset cancelled." cyan; return 0 ;;
 		esac
 	fi
-	backup="${CONFIG_FILE}.bak.$(date '+%Y%m%d-%H%M%S')"
 	if [ "$DRY_RUN" = "true" ]; then
 		if [ -e "$CONFIG_FILE" ]; then
-			cecho "[DRY-RUN] Would back up $CONFIG_FILE to $backup" cyan
+			cecho "[DRY-RUN] Would archive $CONFIG_FILE under $BACKUP_DIR" cyan
 		fi
 		cecho "[DRY-RUN] Would write default configuration to $CONFIG_FILE" cyan
 		return 0
 	fi
 	if [ -e "$CONFIG_FILE" ]; then
-		cp -p "$CONFIG_FILE" "$backup"
+		backup=$(Archive_Config "$CONFIG_FILE")
 		cecho "[INFO] Previous configuration saved to $backup" cyan
 	fi
 	Write_Default_Config
@@ -1248,22 +1285,40 @@ Kernel_Cleanup ()
 				;;
 		esac
 	fi
+	Archive_Conffiles "${PACKAGES_TO_REMOVE[@]}"
 	cecho "[INFO] Removing old kernel packages..." cyan
 	"$APTITUDEBIN" "${APT_UNATTENDED[@]}" purge "${PACKAGES_TO_REMOVE[@]}" || Warn_Handler
 }
 
 ## RELEASE DETECTION ##
-# Sets RELEASE_ID, RELEASE_NAME, RELEASE_ORIGIN (the apt origin of the distro's
-# own archive), RELEASE_CODENAME and RELEASE_STABLE. RELEASE_STABLE is false on
-# Debian testing/sid: they ship no VERSION_ID, and report the testing codename
-# while apt says sid. Returns 1 when the release can't be identified.
+# A release is identified by its base distro's codename (Debian or Ubuntu),
+# plus Linux Mint's own codename on Mint and LMDE, whose releases move both.
+# Sets:
+#   RELEASE_ID, RELEASE_NAME  os-release ID and PRETTY_NAME
+#   RELEASE_ORIGIN            apt origin of the base archive (Debian, Ubuntu)
+#   RELEASE_CODENAME          base codename (trixie, noble)
+#   RELEASE_BASE_VERSION      base version number (13, 24.04), when known
+#   RELEASE_DERIV_ORIGIN      apt origin of Mint's own archive (linuxmint)
+#   RELEASE_DERIV_CODENAME    Mint's codename (zara)
+#   RELEASE_DERIV_VERSION     Mint's version (22.2); its major number is the series
+#   RELEASE_KEY               "trixie", or "zara/noble" on Mint
+#   RELEASE_STABLE            false on Debian testing/sid: they ship no
+#                             VERSION_ID, and report the testing codename while
+#                             apt says sid
+# Returns 1 when the release can't be identified.
 Detect_Installed_Release ()
 {
 	local -a f=()
+	local v=""
 	RELEASE_ID=""
 	RELEASE_NAME=""
 	RELEASE_ORIGIN=""
 	RELEASE_CODENAME=""
+	RELEASE_BASE_VERSION=""
+	RELEASE_DERIV_ORIGIN=""
+	RELEASE_DERIV_CODENAME=""
+	RELEASE_DERIV_VERSION=""
+	RELEASE_KEY=""
 	RELEASE_STABLE=false
 	if [ ! -r /etc/os-release ]; then
 		return 1
@@ -1275,26 +1330,56 @@ Detect_Installed_Release ()
 	if [ -n "${f[1]:-}" ]; then
 		RELEASE_STABLE=true
 	fi
-	# Mint and other Ubuntu derivatives are judged by their Ubuntu base, LMDE
-	# by its Debian base.
 	if [ "$RELEASE_ID" = "debian" ]; then
 		RELEASE_ORIGIN="Debian"
 		RELEASE_CODENAME="${f[2]:-}"
+		RELEASE_BASE_VERSION="${f[1]:-}"
 	elif [ -n "${f[3]:-}" ]; then
 		RELEASE_ORIGIN="Ubuntu"
 		RELEASE_CODENAME="${f[3]}"
+		if [ "$RELEASE_ID" = "ubuntu" ]; then
+			RELEASE_BASE_VERSION="${f[1]:-}"
+		elif [ -r /etc/upstream-release/lsb-release ]; then
+			# Mint records the Ubuntu release it's built on here.
+			RELEASE_BASE_VERSION=$(sed -n 's/^DISTRIB_RELEASE=//p' /etc/upstream-release/lsb-release | tr -d '"')
+		fi
 	elif [ -n "${f[4]:-}" ]; then
 		RELEASE_ORIGIN="Debian"
 		RELEASE_CODENAME="${f[4]}"
+		if [ -r /etc/debian_version ]; then
+			v=$(cat /etc/debian_version)
+			case "$v" in
+				[0-9]*) RELEASE_BASE_VERSION="${v%%.*}" ;;
+			esac
+		fi
+	fi
+	if [ "$RELEASE_ID" = "linuxmint" ]; then
+		RELEASE_DERIV_ORIGIN="linuxmint"
+		RELEASE_DERIV_CODENAME="${f[2]:-}"
+		RELEASE_DERIV_VERSION="${f[1]:-}"
 	fi
 	RELEASE_NAME="${f[5]:-$RELEASE_ID $RELEASE_CODENAME}"
 	if [ -z "$RELEASE_CODENAME" ]; then
 		return 1
 	fi
+	if [ -n "$RELEASE_DERIV_CODENAME" ]; then
+		RELEASE_KEY="$RELEASE_DERIV_CODENAME/$RELEASE_CODENAME"
+	else
+		RELEASE_KEY="$RELEASE_CODENAME"
+	fi
 	return 0
 }
 
-# Every archive in apt's package lists as "origin<TAB>codename<TAB>priority",
+# "zara/noble" -> "zara (noble)"; plain codenames unchanged.
+Release_Label ()
+{
+	case "$1" in
+		*/*) printf '%s (%s)\n' "${1%%/*}" "${1#*/}" ;;
+		*)   printf '%s\n' "$1" ;;
+	esac
+}
+
+# Every archive in apt's package lists as "origin<TAB>codename<TAB>priority<TAB>version",
 # with suite suffixes (-security, -updates, -backports) stripped. Reads apt's
 # view rather than the sources files, so one-line and deb822 formats, disabled
 # stanzas, suite aliases like 'stable' and pinning are all already resolved.
@@ -1304,74 +1389,150 @@ Apt_Release_Codenames ()
 	{ "$APTCACHEBIN" policy 2>/dev/null || true; } | awk '
 		/^[[:space:]]*-?[0-9]+[[:space:]]/ { prio = $1; next }
 		sub(/^[[:space:]]*release[[:space:]]+/, "") {
-			o = l = n = ""
+			o = l = n = v = ""
 			k = split($0, f, ",")
 			for (i = 1; i <= k; i++) {
 				if (f[i] ~ /^o=/) o = substr(f[i], 3)
 				else if (f[i] ~ /^l=/) l = substr(f[i], 3)
 				else if (f[i] ~ /^n=/) n = substr(f[i], 3)
+				else if (f[i] ~ /^v=/) v = substr(f[i], 3)
 			}
 			if (o == "") o = l
 			sub(/-.*/, "", n)
-			if (o != "" && n != "") print o "\t" n "\t" prio
+			if (o != "" && n != "") print o "\t" n "\t" prio "\t" v
 		}' | LC_ALL=C sort -u
 }
 
-# Codenames of the distro's own archives at the highest pin priority among them:
+# Codenames of one origin's archives at the highest pin priority among them:
 # what a full-upgrade will actually move to. Archives pinned below it (testing
 # at 100 on a stable box, or anything outranked by APT::Default-Release) don't
-# count.
+# count. With 'all', every archive of the origin counts regardless of pinning:
+# Mint pins its own components differently (upstream at 700) but never mixes
+# codenames on purpose.
 Release_Targets ()
 {
-	Apt_Release_Codenames | awk -F'\t' -v o="$RELEASE_ORIGIN" '
+	Apt_Release_Codenames | awk -F'\t' -v o="$1" -v all="${2:-}" '
 		$1 == o {
-			p = $3 + 0
+			p = (all == "all") ? 0 : $3 + 0
 			if (!($2 in best) || p > best[$2]) best[$2] = p
 			if (!seen || p > max) { max = p; seen = 1 }
 		}
 		END { for (n in best) if (best[n] == max) print n }' | LC_ALL=C sort
 }
 
-# Origins of other archives (backports, third-party) on the given codename.
-Release_Others ()
+# Version of a release from apt's Release data ("13.2", "24.04"); empty when
+# the suite has none (Debian testing).
+Release_Target_Version ()
 {
-	Apt_Release_Codenames | awk -F'\t' -v o="$RELEASE_ORIGIN" -v c="$1" '$1 != o && $2 == c { print $1 }' \
-		| LC_ALL=C sort -u
+	Apt_Release_Codenames | awk -F'\t' -v o="$1" -v c="$2" '!done && $1 == o && $2 == c && $4 != "" { print $4; done = 1 }'
 }
 
-# Sets RELEASE_STATE to same | upgrade | mixed | unknown, and RELEASE_TARGET to
-# the targeted codename(s). Call Detect_Installed_Release first.
+# Origins of other archives (backports, third-party) still on a release, given
+# as a release key: "trixie", or "zara/noble" to match either codename (XanMod,
+# for one, names its Mint suites after Mint's codename).
+Release_Others ()
+{
+	Apt_Release_Codenames | awk -F'\t' -v o="$RELEASE_ORIGIN" -v d="$RELEASE_DERIV_ORIGIN" -v c="$1" '
+		BEGIN { k = split(c, cs, "/"); for (i = 1; i <= k; i++) old[cs[i]] = 1 }
+		$1 != o && $1 != d && ($2 in old) { print $1 }' | LC_ALL=C sort -u
+}
+
+# Compares what apt targets with the installed release (Detect_Installed_Release
+# first). Sets:
+#   RELEASE_STATE         same | upgrade | mixed | inconsistent | unknown
+#   RELEASE_TARGET        targeted base codename (or the disagreeing ones)
+#   RELEASE_TARGET_KEY    targeted release in RELEASE_KEY form
+#   RELEASE_BASE_CHANGED  true when the base release changes, false for a Mint
+#                         point release (same base, new Mint codename)
+#   RELEASE_MIXED_ORIGIN  the origin whose archives disagree, for 'mixed'
+#   RELEASE_MISMATCH      for 'inconsistent': which half of a Mint release moved
+#   RELEASE_DERIV_MAJOR_FROM, RELEASE_DERIV_MAJOR_TO  Mint series, when known
 Classify_Release ()
 {
-	local -a targets=()
+	local -a base=() deriv=()
+	local to_v series_changed=false
 	RELEASE_STATE=unknown
 	RELEASE_TARGET=""
+	RELEASE_TARGET_KEY=""
+	RELEASE_BASE_CHANGED=false
+	RELEASE_MIXED_ORIGIN=""
+	RELEASE_MISMATCH=""
+	RELEASE_DERIV_MAJOR_FROM=""
+	RELEASE_DERIV_MAJOR_TO=""
 	if [ -z "$RELEASE_ORIGIN" ]; then
 		return 0
 	fi
-	mapfile -t targets < <(Release_Targets)
-	RELEASE_TARGET="${targets[*]}"
-	if [ "${#targets[@]}" -gt 1 ]; then
+	mapfile -t base < <(Release_Targets "$RELEASE_ORIGIN")
+	RELEASE_TARGET="${base[*]}"
+	if [ "${#base[@]}" -eq 0 ]; then
+		return 0
+	fi
+	if [ "${#base[@]}" -gt 1 ]; then
 		RELEASE_STATE=mixed
-	elif [ "${#targets[@]}" -eq 1 ]; then
-		if [ "${targets[0]}" = "$RELEASE_CODENAME" ]; then
-			RELEASE_STATE=same
-		else
-			RELEASE_STATE=upgrade
+		RELEASE_MIXED_ORIGIN="$RELEASE_ORIGIN"
+		return 0
+	fi
+	if [ "${base[0]}" != "$RELEASE_CODENAME" ]; then
+		RELEASE_BASE_CHANGED=true
+	fi
+	RELEASE_TARGET_KEY="${base[0]}"
+	if [ -n "$RELEASE_DERIV_ORIGIN" ]; then
+		mapfile -t deriv < <(Release_Targets "$RELEASE_DERIV_ORIGIN" all)
+		if [ "${#deriv[@]}" -gt 1 ]; then
+			RELEASE_STATE=mixed
+			RELEASE_MIXED_ORIGIN="Linux Mint"
+			RELEASE_TARGET="${deriv[*]}"
+			return 0
 		fi
+		if [ "${#deriv[@]}" -eq 1 ]; then
+			RELEASE_TARGET_KEY="${deriv[0]}/${base[0]}"
+			# Mint's archive carries its version (v=22.3), and the major number is
+			# the series: a new series must come with a new base and vice versa,
+			# or the two halves of the sources were edited separately.
+			to_v=$(Release_Target_Version "$RELEASE_DERIV_ORIGIN" "${deriv[0]}")
+			RELEASE_DERIV_MAJOR_FROM="${RELEASE_DERIV_VERSION%%.*}"
+			RELEASE_DERIV_MAJOR_TO="${to_v%%.*}"
+			case "$RELEASE_DERIV_MAJOR_FROM:$RELEASE_DERIV_MAJOR_TO" in
+				:*|*:|*[!0-9:]*)
+					# No usable version: fall back to the codenames.
+					RELEASE_DERIV_MAJOR_FROM=""
+					RELEASE_DERIV_MAJOR_TO=""
+					if [ "$RELEASE_BASE_CHANGED" = "true" ] && [ "${deriv[0]}" = "$RELEASE_DERIV_CODENAME" ]; then
+						RELEASE_STATE=inconsistent
+						RELEASE_MISMATCH="the $RELEASE_ORIGIN entries target ${base[0]}, but Linux Mint's still target ${deriv[0]}"
+						return 0
+					fi
+					;;
+				*)
+					if [ "$RELEASE_DERIV_MAJOR_TO" -ne "$RELEASE_DERIV_MAJOR_FROM" ]; then
+						series_changed=true
+					fi
+					if [ "$RELEASE_BASE_CHANGED" = "true" ] && [ "$series_changed" = "false" ]; then
+						RELEASE_STATE=inconsistent
+						RELEASE_MISMATCH="the $RELEASE_ORIGIN entries target ${base[0]}, but Linux Mint's still target a $RELEASE_DERIV_MAJOR_FROM.x release (${deriv[0]})"
+						return 0
+					fi
+					if [ "$RELEASE_BASE_CHANGED" = "false" ] && [ "$series_changed" = "true" ]; then
+						RELEASE_STATE=inconsistent
+						RELEASE_MISMATCH="the Linux Mint entries target Mint $to_v (${deriv[0]}), but the $RELEASE_ORIGIN entries still target ${base[0]}"
+						return 0
+					fi
+					;;
+			esac
+		else
+			# No Mint archive in the lists at all: judge by the base alone.
+			RELEASE_TARGET_KEY="$RELEASE_DERIV_CODENAME/${base[0]}"
+		fi
+	fi
+	if [ "$RELEASE_TARGET_KEY" = "$RELEASE_KEY" ]; then
+		RELEASE_STATE=same
+	else
+		RELEASE_STATE=upgrade
 	fi
 }
 
-Release_Upgrade_Command ()
-{
-	case "$RELEASE_ID" in
-		ubuntu)    printf '%s\n' "do-release-upgrade" ;;
-		linuxmint) printf '%s\n' "mintupgrade" ;;
-		*)         printf '%s\n' "apt-up --dist-upgrade" ;;
-	esac
-}
-
-# Sets PENDING_FROM and PENDING_TO from an unfinished release upgrade, if any.
+# Sets PENDING_FROM and PENDING_TO (RELEASE_KEY form) from an unfinished
+# release upgrade, if any.
 Load_Upgrade_State ()
 {
 	PENDING_FROM=""
@@ -1382,8 +1543,10 @@ Load_Upgrade_State ()
 }
 
 # Normal runs must never turn into a release upgrade, whether the sources were
-# edited by hand or a suite alias like 'stable' moved on release day. Sets
-# RELEASE_GUARD_TRIPPED. Needs fresh package lists.
+# edited by hand or a suite alias like 'stable' moved on release day. A Mint
+# point release (new Mint codename, same base) is an ordinary update, like a
+# Debian point release, and passes. Sets RELEASE_GUARD_TRIPPED. Needs fresh
+# package lists.
 Release_Guard ()
 {
 	CURRENT_STEP="checking which release apt targets"
@@ -1391,10 +1554,10 @@ Release_Guard ()
 	STOP_REASON=""
 	Load_Upgrade_State
 	if [ -n "$PENDING_TO" ]; then
-		STOP_REASON="the upgrade from $PENDING_FROM to $PENDING_TO didn't finish"
-		cecho "[ERROR] The upgrade from $PENDING_FROM to $PENDING_TO didn't finish; a normal run won't touch a half-upgraded system." red
+		STOP_REASON="the upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish"
+		cecho "[ERROR] The upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish; a normal run won't touch a half-upgraded system." red
 		cecho "        Finish it with: apt-up --dist-upgrade" red
-		cecho "        (If you abandoned it and restored $PENDING_FROM yourself, delete $RELEASE_UPGRADE_STATE.)" red
+		cecho "        (If you abandoned it and restored $(Release_Label "$PENDING_FROM") yourself, delete $RELEASE_UPGRADE_STATE.)" red
 		RELEASE_GUARD_TRIPPED=true
 		return 0
 	fi
@@ -1404,17 +1567,30 @@ Release_Guard ()
 	Classify_Release
 	case "$RELEASE_STATE" in
 		upgrade)
-			STOP_REASON="apt now targets $RELEASE_TARGET, but $RELEASE_CODENAME is installed"
+			if [ "$RELEASE_BASE_CHANGED" != "true" ]; then
+				return 0
+			fi
+			STOP_REASON="apt now targets $(Release_Label "$RELEASE_TARGET_KEY"), but $(Release_Label "$RELEASE_KEY") is installed"
 			cecho "[ERROR] $STOP_REASON. A normal run won't change releases." red
-			cecho "        To upgrade: $(Release_Upgrade_Command)" red
+			cecho "        To upgrade: apt-up --dist-upgrade" red
 			cecho "        To stay on $RELEASE_CODENAME: if your sources use a suite alias such as 'stable', it now" red
 			cecho "        means $RELEASE_TARGET; name $RELEASE_CODENAME instead." red
 			RELEASE_GUARD_TRIPPED=true
 			;;
 		mixed)
-			STOP_REASON="$RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET (installed: $RELEASE_CODENAME)"
+			STOP_REASON="$RELEASE_MIXED_ORIGIN sources disagree on the release: $RELEASE_TARGET"
 			cecho "[ERROR] Your $STOP_REASON." red
-			cecho "        Point every $RELEASE_ORIGIN entry, security and updates included, at one codename." red
+			if [ "$RELEASE_MIXED_ORIGIN" = "$RELEASE_ORIGIN" ]; then
+				cecho "        Point every $RELEASE_ORIGIN entry, security and updates included, at one codename." red
+			else
+				cecho "        Point every $RELEASE_MIXED_ORIGIN entry at one codename." red
+			fi
+			RELEASE_GUARD_TRIPPED=true
+			;;
+		inconsistent)
+			STOP_REASON="$RELEASE_MISMATCH"
+			cecho "[ERROR] ${RELEASE_MISMATCH^}." red
+			cecho "        A new Mint series moves both; point both at the new release, then use: apt-up --dist-upgrade" red
 			RELEASE_GUARD_TRIPPED=true
 			;;
 	esac
@@ -1448,7 +1624,7 @@ Preflight_Stop ()
 	local line first=true
 	for line in "$@"; do
 		if [ "$first" = "true" ]; then
-			STOP_REASON="$line"
+			STOP_REASON="${line%:}"
 			cecho "[ERROR] $line" red
 			first=false
 		else
@@ -1482,28 +1658,141 @@ Check_Session ()
 	SESSION_SSH_BARE="$ssh"
 }
 
+# Installed packages a full-upgrade will leave exactly as they are, one per line:
+#   "newer PKG INSTALLED AVAILABLE"  the archives only carry older versions
+#   "local PKG INSTALLED"            no configured archive carries it at all
+# apt's candidate staying on the installed version, with no archive carrying
+# that version, means apt has nowhere to move the package.
+Local_Package_Report ()
+{
+	local -a pkgs=()
+	# shellcheck disable=SC2016
+	mapfile -t pkgs < <({ "$DPKGQUERYBIN" -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null || true; } \
+		| awk -F'\t' '$1 ~ /^[hi]i/ { print $2 }')
+	if [ "${#pkgs[@]}" -eq 0 ]; then
+		return 0
+	fi
+	{ LC_ALL=C "$APTCACHEBIN" policy "${pkgs[@]}" 2>/dev/null || true; } | awk '
+		function flush() {
+			if (pkg != "" && inst != "" && cand == inst && !remote) {
+				if (best == "") print "local", pkg, inst
+				else print "newer", pkg, inst, best
+			}
+			pkg = inst = cand = best = cur = ""; remote = 0; cur_inst = 0
+		}
+		{ match($0, /^ */); ind = RLENGTH }
+		ind == 0 && /:$/ { flush(); pkg = substr($0, 1, length($0) - 1); next }
+		ind == 2 && $1 == "Installed:" { inst = ($2 == "(none)") ? "" : $2; next }
+		ind == 2 && $1 == "Candidate:" { cand = $2; next }
+		ind == 1 && $1 == "***" { cur_inst = 1; cur = $2; next }
+		ind == 5 { cur_inst = 0; cur = $1; next }
+		ind == 8 && $2 != "/var/lib/dpkg/status" {
+			if (cur_inst) remote = 1
+			else if (best == "") best = cur
+			next
+		}
+		END { flush() }'
+}
+
+# Every archive outside the distro's own (backports, PPAs, vendor repos), one
+# per line: "origin<TAB>suites<TAB>stale<TAB>count<TAB>packages". packages are
+# the installed ones whose installed or candidate version comes from it, so a
+# repo kept for one forgotten package shows up with that package; stale is the
+# old codename a suite still names (either half of a key like "zena/noble";
+# XanMod names its Mint suites after Mint's codename), or "-".
+Archive_Report ()
+{
+	local -a pkgs=()
+	# shellcheck disable=SC2016
+	mapfile -t pkgs < <({ "$DPKGQUERYBIN" -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null || true; } \
+		| awk -F'\t' '$1 ~ /^[hi]i/ { print $2 }')
+	if [ "${#pkgs[@]}" -eq 0 ]; then
+		pkgs=(apt)
+	fi
+	awk -v o="$RELEASE_ORIGIN" -v d="$RELEASE_DERIV_ORIGIN" -v c="$1" '
+		BEGIN { k = split(c, cs, "/"); for (i = 1; i <= k; i++) old[cs[i]] = 1 }
+		# File 1, apt-cache policy: map each "URL suite/component arch Packages"
+		# source to the origin its release line names.
+		FNR == NR {
+			if (match($0, /^ *-?[0-9]+ /)) { key = substr($0, RLENGTH + 1); next }
+			if (sub(/^[[:space:]]*release[[:space:]]+/, "")) {
+				org = l = n = ""
+				k = split($0, f, ",")
+				for (i = 1; i <= k; i++) {
+					if (f[i] ~ /^o=/) org = substr(f[i], 3)
+					else if (f[i] ~ /^l=/) l = substr(f[i], 3)
+					else if (f[i] ~ /^n=/) n = substr(f[i], 3)
+				}
+				if (org == "") org = l
+				if (key != "" && org != "" && org != o && org != d) {
+					origin_of[key] = org
+					known[org] = 1
+					if (n != "" && !((org SUBSEP n) in had)) {
+						had[org SUBSEP n] = 1
+						suites[org] = suites[org] (suites[org] == "" ? "" : " ") n
+						cn = n; sub(/-.*/, "", cn)
+						if (cn in old) stale[org] = cn
+					}
+				}
+				key = ""
+			}
+			next
+		}
+		# File 2, apt-cache policy for every installed package.
+		{ match($0, /^ */); ind = RLENGTH }
+		ind == 0 && /:$/ { pkg = substr($0, 1, length($0) - 1); inst = cand = cur = ""; next }
+		ind == 2 && $1 == "Installed:" { inst = $2; next }
+		ind == 2 && $1 == "Candidate:" { cand = $2; next }
+		ind == 1 && $1 == "***" { cur = $2; next }
+		ind == 5 { cur = $1; next }
+		ind == 8 && (cur == inst || cur == cand) {
+			key = $0; sub(/^ *-?[0-9]+ /, "", key)
+			org = origin_of[key]
+			if (org != "" && !((org SUBSEP pkg) in counted)) {
+				counted[org SUBSEP pkg] = 1
+				count[org]++
+				list[org] = list[org] (list[org] == "" ? "" : " ") pkg
+			}
+		}
+		END {
+			for (org in known)
+				printf "%s\t%s\t%s\t%d\t%s\n", org, (suites[org] == "" ? "-" : suites[org]), ((org in stale) ? stale[org] : "-"), count[org] + 0, list[org]
+		}' <({ "$APTCACHEBIN" policy 2>/dev/null || true; }) \
+		<({ LC_ALL=C "$APTCACHEBIN" policy "${pkgs[@]}" 2>/dev/null || true; }) | LC_ALL=C sort -f
+}
+
 # Disk space for the upgrade, from apt's own estimate. Archives land in the apt
 # cache; installed files mostly under /usr. If both share a filesystem, the
 # download and the install have to fit there together.
+#
+# Stage 'preflight': per the Debian release notes, apt may not be able to work
+# out the full upgrade until the minimal upgrade has run, so that's a warning
+# and SPACE_RECHECK is set. Stage 'after-minimal': the same failure stops the
+# run before the full upgrade.
 Release_Space_Check ()
 {
-	local prefix="$1" out errors dl inst dl_b inst_b line
+	local prefix="$1" stage="$2" out errors dl inst dl_b inst_b line
 	local -a lines=()
 	local cache="/var/cache/apt/archives" cache_free usr_free cache_mnt usr_mnt
-	CURRENT_STEP="estimating disk space for the release upgrade"
+	if [ "$stage" = "after-minimal" ]; then
+		CURRENT_STEP="checking the full upgrade after the minimal upgrade"
+	else
+		CURRENT_STEP="estimating disk space for the release upgrade"
+	fi
 	out=$(LC_ALL=C "$APTGETBIN" -o APT::Get::Trivial-Only=true full-upgrade 2>&1) || true
 	errors=$(printf '%s\n' "$out" | awk '/^E: / && !/Trivial Only specified/')
 	if [ -n "$errors" ]; then
 		mapfile -t lines <<< "$errors"
-		if [ "$RESUMING" = "true" ]; then
-			# Expected on a half-finished upgrade; the repair steps run first.
-			cecho "[WARNING] apt reports problems left by the interrupted upgrade:" boldyellow
+		if [ "$stage" = "after-minimal" ]; then
+			Preflight_Stop "apt still can't work out the full upgrade:" "${lines[@]}" \
+				"Resolve it (a held or third-party package is the usual cause), then run --dist-upgrade again to resume."
+		else
+			SPACE_RECHECK=true
+			cecho "[WARNING] apt can't work out the full upgrade yet; it's checked again after the minimal upgrade:" boldyellow
 			for line in "${lines[@]}"; do
 				cecho "          $line" boldyellow
 			done
-			return 0
 		fi
-		Preflight_Stop "apt can't work out the upgrade:" "${lines[@]}"
 		return 0
 	fi
 	dl=$(sed -nE 's#^Need to get ([^/]+)(/.*)? of archives\.$#\1#p' <<< "$out")
@@ -1541,28 +1830,84 @@ Release_Space_Check ()
 	fi
 }
 
+# Supported paths: Debian one release at a time; Ubuntu (and Mint's Ubuntu
+# base) to the next release, or from an LTS to the next LTS. Stops on anything
+# else. Silent when a version isn't known (Debian testing has none).
+Release_Path_Check ()
+{
+	local from="$RELEASE_BASE_VERSION" to fy fm ty tm from_n to_n next_n lts_n based=""
+	if [ -n "$RELEASE_DERIV_MAJOR_TO" ]; then
+		if [ "$RELEASE_DERIV_MAJOR_TO" -lt "$RELEASE_DERIV_MAJOR_FROM" ]; then
+			Preflight_Stop "apt targets Linux Mint $RELEASE_DERIV_MAJOR_TO, older than the installed $RELEASE_DERIV_VERSION; releases can't be downgraded."
+			return 0
+		elif [ "$RELEASE_DERIV_MAJOR_TO" -gt "$((RELEASE_DERIV_MAJOR_FROM + 1))" ]; then
+			Preflight_Stop "Linux Mint upgrades one series at a time: $RELEASE_DERIV_MAJOR_FROM → $((RELEASE_DERIV_MAJOR_FROM + 1)) first, not straight to $RELEASE_DERIV_MAJOR_TO."
+			return 0
+		fi
+	fi
+	to=$(Release_Target_Version "$RELEASE_ORIGIN" "$RELEASE_TARGET")
+	if [ -z "$from" ] || [ -z "$to" ]; then
+		return 0
+	fi
+	if [ -n "$RELEASE_DERIV_ORIGIN" ]; then
+		based=" ($RELEASE_NAME is built on $RELEASE_ORIGIN $from)"
+	fi
+	case "$RELEASE_ORIGIN" in
+		Debian)
+			from="${from%%[!0-9]*}"
+			to="${to%%[!0-9]*}"
+			if [ -z "$from" ] || [ -z "$to" ]; then
+				return 0
+			fi
+			if [ "$to" -lt "$from" ]; then
+				Preflight_Stop "apt targets Debian $to, older than the installed Debian $from$based; releases can't be downgraded."
+			elif [ "$to" -gt "$((from + 1))" ]; then
+				Preflight_Stop "Debian upgrades one release at a time$based: $from → $((from + 1)) first, not straight to $to." \
+					"Point the Debian entries at the next release, upgrade, then repeat."
+			fi
+			;;
+		Ubuntu)
+			fy="${from%%.*}"; fm="${from#*.}"; ty="${to%%.*}"; tm="${to#*.}"
+			case "$fy$fm$ty$tm" in
+				*[!0-9]*|"") return 0 ;;
+			esac
+			from_n=$(( 10#$fy * 100 + 10#$fm ))
+			to_n=$(( 10#$ty * 100 + 10#$tm ))
+			if [ "$((10#$fm))" -eq 4 ]; then
+				next_n=$(( 10#$fy * 100 + 10 ))
+			else
+				next_n=$(( (10#$fy + 1) * 100 + 4 ))
+			fi
+			lts_n=0
+			if [ "$((10#$fm))" -eq 4 ] && [ "$((10#$fy % 2))" -eq 0 ]; then
+				lts_n=$(( (10#$fy + 2) * 100 + 4 ))
+			fi
+			if [ "$to_n" -lt "$from_n" ]; then
+				Preflight_Stop "apt targets Ubuntu $to, older than the installed $from$based; releases can't be downgraded."
+			elif [ "$to_n" -ne "$next_n" ] && [ "$to_n" -ne "$lts_n" ]; then
+				Preflight_Stop "Ubuntu upgrades to the next release, or from an LTS to the next LTS; $from → $to is neither$based." \
+					"Upgrade to $(printf '%d.%02d' "$((next_n / 100))" "$((next_n % 100))") first."
+			fi
+			;;
+	esac
+}
+
 # Everything worth knowing before a release upgrade, as facts about this
 # machine. Sets PREFLIGHT_BLOCKED; stops at the first blocking problem that
 # makes later checks meaningless. Needs fresh package lists.
 Release_Preflight ()
 {
-	local prefix="$1" audit
-	local -a holds=() others=() lines=()
+	local prefix="$1" audit line pkg ver avail org suites stale count pkgs_from what stale_any
+	local -a holds=() lines=() newer=() archives=() from=()
 	PREFLIGHT_BLOCKED=false
 	STOP_REASON=""
+	SPACE_RECHECK=false
 	CURRENT_STEP="checking the system before the release upgrade"
 
 	if ! Detect_Installed_Release; then
 		Preflight_Stop "Can't tell which release is installed: /etc/os-release has no usable codename."
 		return 0
 	fi
-	case "$RELEASE_ID" in
-		ubuntu|linuxmint)
-			Preflight_Stop "$RELEASE_NAME upgrades between releases with $(Release_Upgrade_Command), which handles" \
-				"release-specific transitions that a plain full-upgrade skips. Use that instead."
-			return 0
-			;;
-	esac
 	if [ "$RELEASE_STABLE" != "true" ]; then
 		Preflight_Stop "$RELEASE_NAME follows a moving suite (testing/unstable); there's no release to upgrade to." \
 			"A normal apt-up run already keeps it current."
@@ -1574,18 +1919,19 @@ Release_Preflight ()
 	Load_Upgrade_State
 	Classify_Release
 	RESUMING=false
-	PREFLIGHT_FROM="$RELEASE_CODENAME"
+	PREFLIGHT_FROM="$RELEASE_KEY"
 	audit=$("$DPKGBIN" --audit 2>&1) || true
 	if [ -n "$PENDING_TO" ]; then
-		if [ "$RELEASE_STATE" = "mixed" ] || [ "$RELEASE_STATE" = "unknown" ] || [ "$RELEASE_TARGET" != "$PENDING_TO" ]; then
-			Preflight_Stop "The upgrade from $PENDING_FROM to $PENDING_TO didn't finish, but apt now targets ${RELEASE_TARGET:-no $RELEASE_ORIGIN release}." \
-				"Point the $RELEASE_ORIGIN entries back at $PENDING_TO, then run --dist-upgrade again to finish it." \
-				"(If you abandoned it and restored $PENDING_FROM yourself, delete $RELEASE_UPGRADE_STATE.)"
+		if [ "$RELEASE_STATE" = "mixed" ] || [ "$RELEASE_STATE" = "unknown" ] || [ "$RELEASE_STATE" = "inconsistent" ] \
+			|| [ "$RELEASE_TARGET_KEY" != "$PENDING_TO" ]; then
+			Preflight_Stop "The upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish, but apt now targets ${RELEASE_TARGET_KEY:-${RELEASE_TARGET:-no $RELEASE_ORIGIN release}}." \
+				"Point the entries back at $(Release_Label "$PENDING_TO"), then run --dist-upgrade again to finish it." \
+				"(If you abandoned it and restored $(Release_Label "$PENDING_FROM") yourself, delete $RELEASE_UPGRADE_STATE.)"
 			return 0
 		fi
 		RESUMING=true
 		PREFLIGHT_FROM="$PENDING_FROM"
-		cecho "$prefix Release:  resuming $PENDING_FROM → $PENDING_TO (now reports: $RELEASE_NAME)" cyan
+		cecho "$prefix Release:  resuming $(Release_Label "$PENDING_FROM") → $(Release_Label "$PENDING_TO") (now reports: $RELEASE_NAME)" cyan
 	else
 		case "$RELEASE_STATE" in
 			unknown)
@@ -1593,25 +1939,41 @@ Release_Preflight ()
 				return 0
 				;;
 			mixed)
-				Preflight_Stop "Your $RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
-					"Point every $RELEASE_ORIGIN entry, security and updates included, at the new codename."
+				if [ "$RELEASE_MIXED_ORIGIN" = "$RELEASE_ORIGIN" ]; then
+					Preflight_Stop "Your $RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
+						"Point every $RELEASE_ORIGIN entry, security and updates included, at the same codename."
+				else
+					Preflight_Stop "Your $RELEASE_MIXED_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
+						"Point every $RELEASE_MIXED_ORIGIN entry at the same codename."
+				fi
+				return 0
+				;;
+			inconsistent)
+				Preflight_Stop "${RELEASE_MISMATCH^}." \
+					"A new Mint series moves both: point the Mint and $RELEASE_ORIGIN entries at the same new release."
 				return 0
 				;;
 			same)
 				if [ -n "$audit" ] || ! "$APTGETBIN" check >/dev/null 2>&1; then
 					# Most likely an upgrade started outside apt-up, interrupted after
 					# base-files moved /etc/os-release on.
-					Preflight_Stop "apt targets $RELEASE_CODENAME, which /etc/os-release reports as installed, but packages are unconfigured or broken." \
+					Preflight_Stop "apt targets $(Release_Label "$RELEASE_KEY"), which /etc/os-release reports as installed, but packages are unconfigured or broken." \
 						"To finish an interrupted upgrade started outside apt-up:" \
 						"  dpkg --configure -a && apt-get -f install && apt-get full-upgrade"
 				else
-					Preflight_Stop "apt sources still target $RELEASE_CODENAME, the installed release; there's nothing to upgrade to." \
-						"Point the $RELEASE_ORIGIN entries at the new codename, then run --dist-upgrade again."
+					Preflight_Stop "apt sources still target $(Release_Label "$RELEASE_KEY"), the installed release; there's nothing to upgrade to." \
+						"Point the entries at the new release, then run --dist-upgrade again."
 				fi
 				return 0
 				;;
 		esac
-		cecho "$prefix Release:  $RELEASE_NAME → $RELEASE_TARGET" cyan
+		cecho "$prefix Release:  $RELEASE_NAME → $(Release_Label "$RELEASE_TARGET_KEY")" cyan
+		if [ "$RELEASE_BASE_CHANGED" = "true" ]; then
+			Release_Path_Check
+			if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
+				return 0
+			fi
+		fi
 	fi
 
 	if [ -n "$audit" ]; then
@@ -1624,15 +1986,72 @@ Release_Preflight ()
 		fi
 	fi
 
-	Release_Space_Check "$prefix"
+	# What the distro's own upgrader would add, so it's a known gap, not a surprise.
+	if [ "$RESUMING" != "true" ] && [ "$RELEASE_BASE_CHANGED" = "true" ]; then
+		case "$RELEASE_ID" in
+			ubuntu)
+				cecho "$prefix do-release-upgrade would also apply per-release fixes; check whether any apply here:" cyan
+				cecho "$prefix   https://git.launchpad.net/ubuntu-release-upgrader/tree/DistUpgrade/DistUpgradeQuirks.py" cyan
+				;;
+			linuxmint)
+				cecho "$prefix Linux Mint supports major upgrades only from the last point release of a series (installed: $RELEASE_DERIV_VERSION)." cyan
+				;;
+		esac
+	fi
+
+	Release_Space_Check "$prefix" preflight
 	if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
 		return 0
 	fi
 
-	mapfile -t others < <(Release_Others "$PREFLIGHT_FROM")
-	if [ "${#others[@]}" -gt 0 ]; then
-		cecho "[WARNING] Other archives still on $PREFLIGHT_FROM: $(Join ', ' "${others[@]}")" boldyellow
-		cecho "          Point them at $RELEASE_TARGET or disable them before upgrading." boldyellow
+	# Packages the upgrade can't move: mintupgrade downgrades these; apt-up
+	# shows them so you can decide.
+	mapfile -t newer < <(Local_Package_Report | awk '$1 == "newer" { print $2 " " $3 " " $4 }')
+	if [ "${#newer[@]}" -gt 0 ]; then
+		if [ "${#newer[@]}" -eq 1 ]; then
+			cecho "[WARNING] 1 installed package is newer than anything in the new release; the upgrade leaves it as it is:" boldyellow
+		else
+			cecho "[WARNING] ${#newer[@]} installed packages are newer than anything in the new release; the upgrade leaves them as they are:" boldyellow
+		fi
+		for line in "${newer[@]:0:10}"; do
+			read -r pkg ver avail <<< "$line"
+			cecho "            $pkg $ver (available: $avail)" boldyellow
+		done
+		if [ "${#newer[@]}" -gt 10 ]; then
+			cecho "            ... and $(( ${#newer[@]} - 10 )) more" boldyellow
+		fi
+		read -r pkg ver avail <<< "${newer[0]}"
+		cecho "          To switch one to the release's version: apt-get install --allow-downgrades $pkg=$avail" boldyellow
+	fi
+
+	# Every non-distro archive, so a repo added for one package and long
+	# forgotten gets a look before the upgrade.
+	mapfile -t archives < <(Archive_Report "$PREFLIGHT_FROM")
+	if [ "${#archives[@]}" -gt 0 ]; then
+		cecho "$prefix Other archives in your sources (${#archives[@]}):" cyan
+		stale_any=false
+		for line in "${archives[@]}"; do
+			IFS=$'\t' read -r org suites stale count pkgs_from <<< "$line"
+			if [ "$count" -eq 0 ]; then
+				what="nothing installed from it"
+			else
+				read -r -a from <<< "$pkgs_from"
+				what="$count installed: $(Join ' ' "${from[@]:0:3}")"
+				if [ "$count" -gt 3 ]; then
+					what+=" +$((count - 3)) more"
+				fi
+			fi
+			line=$(printf '%-20s %-18s %s' "$org" "$suites" "$what")
+			if [ "$stale" != "-" ]; then
+				cecho "         $line  ← still on $stale" boldyellow
+				stale_any=true
+			else
+				cecho "         $line" cyan
+			fi
+		done
+		if [ "$stale_any" = "true" ]; then
+			cecho "[WARNING] Marked archives won't follow the upgrade; point them at the new release where they offer it." boldyellow
+		fi
 	fi
 	if [ -x "$APTMARKBIN" ]; then
 		mapfile -t holds < <({ "$APTMARKBIN" showhold 2>/dev/null || true; } | sed '/^$/d')
@@ -1644,10 +2063,10 @@ Release_Preflight ()
 	if [ "$SESSION_SSH_BARE" = "true" ]; then
 		cecho "[WARNING] Running over SSH outside tmux/screen; a dropped connection would interrupt dpkg." boldyellow
 	fi
-	if [ "$RELEASE_ORIGIN" = "Debian" ]; then
+	if [ "$RELEASE_ID" = "debian" ]; then
 		cecho "$prefix Back up first, and read the release notes: https://www.debian.org/releases/$RELEASE_TARGET/releasenotes" cyan
 	else
-		cecho "$prefix Back up first, and read the release notes for $RELEASE_TARGET." cyan
+		cecho "$prefix Back up first, and read the release notes for $(Release_Label "$RELEASE_TARGET_KEY")." cyan
 	fi
 }
 
@@ -1666,9 +2085,9 @@ Dist_Upgrade ()
 	fi
 	echo
 	if [ "$RESUMING" = "true" ]; then
-		Ask "==> Resume the upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N] "
+		Ask "==> Resume the upgrade $(Release_Label "$PREFLIGHT_FROM") → $(Release_Label "$RELEASE_TARGET_KEY")? [y/N] "
 	else
-		Ask "==> Upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N] "
+		Ask "==> Upgrade $(Release_Label "$PREFLIGHT_FROM") → $(Release_Label "$RELEASE_TARGET_KEY")? [y/N] "
 	fi
 	case "$REPLY" in
 		[yY]|[yY][eE][sS]) ;;
@@ -1679,7 +2098,7 @@ Dist_Upgrade ()
 	esac
 
 	UPGRADE_FROM="$PREFLIGHT_FROM"
-	UPGRADE_TO="$RELEASE_TARGET"
+	UPGRADE_TO="$RELEASE_TARGET_KEY"
 	# Recorded before anything changes, so an interrupted upgrade can be
 	# resumed even after base-files has moved /etc/os-release on. A resumed
 	# upgrade keeps the original record, whose mtime still marks the start.
@@ -1712,8 +2131,16 @@ Dist_Upgrade ()
 		Error_Handler
 	}
 
-	CURRENT_STEP="upgrading to $UPGRADE_TO"
-	cecho "[INFO] Full upgrade to $UPGRADE_TO..." cyan
+	if [ "$SPACE_RECHECK" = "true" ]; then
+		PREFLIGHT_BLOCKED=false
+		Release_Space_Check "[INFO]" after-minimal
+		if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
+			Error_Handler
+		fi
+	fi
+
+	CURRENT_STEP="upgrading to $(Release_Label "$UPGRADE_TO")"
+	cecho "[INFO] Full upgrade to $(Release_Label "$UPGRADE_TO")..." cyan
 	"$APTGETBIN" full-upgrade || {
 		cecho "[ERROR] Full upgrade failed; the system is partly upgraded." red
 		Error_Handler
@@ -1729,8 +2156,8 @@ Dist_Upgrade ()
 # scrolled away by the sections that follow the upgrade.
 Release_Upgrade_Summary ()
 {
-	local f autoremove more=""
-	local -a pending=() replaced=() obsolete=() others=()
+	local f rc autoremove kind pkg ver avail
+	local -a pending=() replaced=() local_pkgs=() newer=() others=()
 	if [ -z "$UPGRADE_STARTED" ]; then
 		return 0
 	fi
@@ -1738,13 +2165,13 @@ Release_Upgrade_Summary ()
 
 	Detect_Installed_Release || true
 	if [ "$UPGRADE_DONE" != "true" ]; then
-		cecho "[ERROR] The upgrade to $UPGRADE_TO didn't finish. Don't reboot until it does." red
+		cecho "[ERROR] The upgrade to $(Release_Label "$UPGRADE_TO") didn't finish. Don't reboot until it does." red
 		cecho "        Fix what stopped it, then run 'apt-up --dist-upgrade' again to resume." red
-	elif [ "$RELEASE_CODENAME" != "$UPGRADE_FROM" ]; then
-		cecho "[INFO] Upgraded $UPGRADE_FROM → $RELEASE_CODENAME: $RELEASE_NAME" boldgreen
+	elif [ "$RELEASE_KEY" != "$UPGRADE_FROM" ]; then
+		cecho "[INFO] Upgraded $(Release_Label "$UPGRADE_FROM") → $(Release_Label "$RELEASE_KEY"): $RELEASE_NAME" boldgreen
 		cecho "[IMPORTANT] Reboot soon: kernel $(uname -r) was loaded before the upgrade." boldmagenta
 	else
-		cecho "[WARNING] /etc/os-release still reports $UPGRADE_FROM; check that the upgrade completed." boldyellow
+		cecho "[WARNING] /etc/os-release still reports $(Release_Label "$UPGRADE_FROM"); check that the upgrade completed." boldyellow
 	fi
 
 	# dpkg renames files into place, which sets ctime (mtime comes from the
@@ -1773,21 +2200,41 @@ Release_Upgrade_Summary ()
 	fi
 	mapfile -t others < <(Release_Others "$UPGRADE_FROM")
 	if [ "${#others[@]}" -gt 0 ]; then
-		cecho "[WARNING] Archives still on $UPGRADE_FROM: $(Join ', ' "${others[@]}")" boldyellow
+		cecho "[WARNING] Archives still on $(Release_Label "$UPGRADE_FROM"): $(Join ', ' "${others[@]}")" boldyellow
 	fi
 
-	mapfile -t obsolete < <({ "$APTITUDEBIN" search --disable-columns -F '%p' '~o' 2>/dev/null || true; } \
-		| sed 's/[[:space:]]*$//;/^$/d' | LC_ALL=C sort)
-	if [ "${#obsolete[@]}" -gt 0 ]; then
-		if [ "${#obsolete[@]}" -gt 15 ]; then
-			more=" ... and $(( ${#obsolete[@]} - 15 )) more (aptitude search '~o')"
+	while read -r kind pkg ver avail; do
+		if [ "$kind" = "newer" ]; then
+			newer+=("$pkg $ver (available: $avail)")
+		elif [ "$kind" = "local" ]; then
+			local_pkgs+=("$pkg")
 		fi
-		cecho "[INFO] Installed but in no configured archive (${#obsolete[@]}); remove what you don't need:" cyan
-		cecho "         $(Join ' ' "${obsolete[@]:0:15}")$more" cyan
+	done < <(Local_Package_Report)
+	if [ "${#newer[@]}" -gt 0 ]; then
+		cecho "[WARNING] Left at versions newer than the new release's (built for the old one):" boldyellow
+		for f in "${newer[@]:0:10}"; do
+			cecho "            $f" boldyellow
+		done
+		if [ "${#newer[@]}" -gt 10 ]; then
+			cecho "            ... and $(( ${#newer[@]} - 10 )) more" boldyellow
+		fi
+	fi
+	if [ "${#local_pkgs[@]}" -gt 0 ]; then
+		cecho "[INFO] Installed but in no configured archive (${#local_pkgs[@]}); remove what you don't need:" cyan
+		if [ "${#local_pkgs[@]}" -gt 15 ]; then
+			cecho "         $(Join ' ' "${local_pkgs[@]:0:15}") ... and $(( ${#local_pkgs[@]} - 15 )) more" cyan
+		else
+			cecho "         $(Join ' ' "${local_pkgs[@]}")" cyan
+		fi
 	fi
 	autoremove=$({ "$APTGETBIN" -s autoremove 2>/dev/null || true; } | awk '/^Remv/ { n++ } END { print n + 0 }')
 	if [ "$autoremove" -gt 0 ]; then
 		cecho "[INFO] $autoremove packages are no longer needed: apt-get autoremove" cyan
+	fi
+	# shellcheck disable=SC2016
+	rc=$({ "$DPKGQUERYBIN" -W -f='${db:Status-Abbrev}\n' 2>/dev/null || true; } | awk '/^rc/ { n++ } END { print n + 0 }')
+	if [ "$rc" -gt 0 ]; then
+		cecho "[INFO] $rc removed packages left their config files behind; review with: apt list '?config-files'" cyan
 	fi
 	echo
 }
@@ -1806,10 +2253,10 @@ Dist_Upgrade_DryRun ()
 		return 0
 	fi
 	if [ "$RESUMING" = "true" ]; then
-		cecho "[DRY-RUN] Would ask: Resume the upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N]" cyan
+		cecho "[DRY-RUN] Would ask: Resume the upgrade $(Release_Label "$PREFLIGHT_FROM") → $(Release_Label "$RELEASE_TARGET_KEY")? [y/N]" cyan
 		cecho "[DRY-RUN] Would run dpkg --configure -a and apt-get -f install first" cyan
 	else
-		cecho "[DRY-RUN] Would ask: Upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N]" cyan
+		cecho "[DRY-RUN] Would ask: Upgrade $(Release_Label "$PREFLIGHT_FROM") → $(Release_Label "$RELEASE_TARGET_KEY")? [y/N]" cyan
 	fi
 
 	CURRENT_STEP="simulating the release upgrade (dry-run)"
@@ -2102,7 +2549,7 @@ Sanity_Check
 Apply_Resource_Limits
 
 # Only show the export section if there is something to export
-if [ -n "$EXPORT_VARS" ] || [ "$DRY_RUN" = "true" ]; then
+if [ -n "$EXPORT_VARS" ] || [ "$DRY_RUN" = "true" ] || [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
 	Print_Header "Exporting global variables..."
 	CURRENT_STEP="exporting global variables"
 	# shellcheck disable=SC2086  # word splitting is the point here
@@ -2113,6 +2560,10 @@ if [ -n "$EXPORT_VARS" ] || [ "$DRY_RUN" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
 		export IS_DRY_RUN=true
 		cecho "[INFO] Exporting: IS_DRY_RUN=true (for hook scripts)" cyan
+	fi
+	if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
+		export IS_DIST_UPGRADE=true
+		cecho "[INFO] Exporting: IS_DIST_UPGRADE=true (for hook scripts)" cyan
 	fi
 fi
 

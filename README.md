@@ -10,7 +10,7 @@ Built with flexibility and extensibility in mind, it supports colored output, in
 
 - **System Updates:** Runs `aptitude full-upgrade` for packages.
 
-- **Release Upgrades:** `--dist-upgrade` checks the machine first (target release, disk space, held packages, stray third-party sources, SSH without tmux), then upgrades the way the Debian release notes describe. Interactive only. Normal runs never cross into a new release, even when a `stable` alias moves.
+- **Release Upgrades:** `--dist-upgrade` checks the machine first (target release and upgrade path, disk space, packages the upgrade can't move, held packages, stray third-party sources, SSH without tmux), then upgrades the way the Debian release notes describe, on Debian, Ubuntu and Linux Mint. Interactive only, and resumable if interrupted. Normal runs never cross into a new release, even when a `stable` alias moves.
 
 - **Dry-Run Mode:** Preview all changes without modifying the system.
 
@@ -119,7 +119,7 @@ Maintenance actions (run instead of an update):
 --install            Create the config file, hook directories and sample hook
                      where missing. Never overwrites anything that exists.
 --reset-config       Restore /etc/apt-up.conf to defaults. The current file is
-                     backed up alongside it first; hooks are not touched.
+                     archived under /var/backups/apt-up first; hooks are not touched.
 --purge-firmware     Remove the git firmware tree from /lib/firmware/updates and
                      fall back to distro-packaged firmware.
 ```
@@ -127,7 +127,7 @@ Command-line options override the config file.
 
 ### Configuration
 
-Edit `/etc/apt-up.conf` (created by `sudo apt-up --install`). Every setting is documented inline. To start over, `sudo apt-up --reset-config` restores the defaults and saves your current file as `/etc/apt-up.conf.bak.<timestamp>`.
+Edit `/etc/apt-up.conf` (created by `sudo apt-up --install`). Every setting is documented inline. To start over, `sudo apt-up --reset-config` restores the defaults and archives your current file as `/var/backups/apt-up/etc/apt-up.conf.<timestamp>`.
 
 Most toggles are simple booleans. `ENABLE_FIRMWARE_UPDATE` takes three values:
 
@@ -204,6 +204,8 @@ apt-up keeps:
 - the newest installed kernel, or, if you're already running the newest, the one before it.
 
 Every other versioned kernel image is purged along with its headers, including the shared header packages (`linux-headers-<version>-common` on Debian, `linux-headers-<version>` on Ubuntu/Mint). Debian `-unsigned` images are matched to their real kernel version, `-dbg` packages are left alone, and meta-packages such as `linux-image-amd64` are never touched. If you run a self-built kernel that isn't packaged, the two newest packaged kernels are kept as fallbacks.
+
+Any config files the purged packages own are archived under `/var/backups/apt-up` first.
 
 ## Dry-Run Mode
 
@@ -369,7 +371,7 @@ sudo apt-up --dist-upgrade
 
 It runs interactively only. A release upgrade can stop to ask about config files, services and removals, so `--dist-upgrade` refuses to run with `--no-interactive` (a `--dry-run` preview can still run unattended). It's also command-line only: `ENABLE_DIST_UPGRADE` in the config file is ignored.
 
-On Debian it follows the release notes' procedure, using `apt-get`. Ubuntu and Linux Mint have their own upgraders (`do-release-upgrade`, `mintupgrade`) that handle transitions a plain full-upgrade skips, so apt-up sends you to those instead. Debian testing and sid don't have releases to upgrade between.
+It follows the Debian release notes' procedure, using `apt-get` as they recommend for scripts, on Debian and on Ubuntu, Linux Mint and LMDE (see [Ubuntu and Linux Mint](#ubuntu-and-linux-mint)). Debian testing and sid don't have releases to upgrade between.
 
 ### Before anything changes
 
@@ -377,23 +379,31 @@ After refreshing the package lists, apt-up works out which release apt now targe
 
 - the sources still target the installed release, so there's nothing to upgrade to;
 - the distro's own entries disagree, e.g. main points at the new release but security doesn't;
+- the path isn't a supported one: Debian one release at a time, Ubuntu to the next release or LTS to the next LTS;
 - dpkg reports an unfinished or broken earlier run (`dpkg --audit`);
-- apt can't work out the upgrade, or there isn't enough disk space for it.
+- there isn't enough disk space.
 
 It warns about:
 
-- other archives (backports, third-party repos) still on the old release;
+- installed packages newer than anything in the new release (from backports or a PPA, say), which the upgrade can't move. Each comes with the `apt-get install --allow-downgrades` command to switch it to the release's version;
+- other archives still on the old release (see below);
 - held packages;
 - running over SSH outside tmux/screen, where a dropped connection would interrupt dpkg.
+
+It also lists every archive outside the distro's own (backports, PPAs, vendor repos), with the installed packages that come from each. Most third-party repos (XanMod, Liquorix, deb-multimedia, …) upgrade cleanly alongside the distro, so this list is information, not a hoop. It's there so a repo you added years ago for a single package, or one with nothing installed from it anymore, gets a look before the upgrade. Archives whose suite still names the old release are marked, since they won't follow the upgrade unless you point them at the new one.
 
 Then it asks once, naming the transition:
 
 ```
 [INFO] Release:  Debian GNU/Linux 13 (trixie) → forky
 [INFO] Space:    1,840 MB to download, 4,210 MB more once installed; 33GB free on /
-[WARNING] Other archives still on trixie: Debian Backports, Docker
-          Point them at forky or disable them before upgrading.
-[WARNING] Held packages won't be upgraded and can block the upgrade: nvidia-driver
+[INFO] Other archives in your sources (5):
+         Debian Backports     trixie-backports   1 installed: libfoo1  ← still on trixie
+         Docker               trixie             2 installed: docker-ce docker-ce-cli  ← still on trixie
+         Google LLC           stable             nothing installed from it
+         Spotify              stable             1 installed: spotify-client
+         XanMod               releases           4 installed: linux-xanmod-x64v3 linux-image-6.17.9-x64v3-xanmod1 linux-headers-6.17.9-x64v3-xanmod1 +1 more
+[WARNING] Marked archives won't follow the upgrade; point them at the new release where they offer it.
 [INFO] Back up first, and read the release notes: https://www.debian.org/releases/forky/releasenotes
 
 ==> Upgrade trixie → forky? [y/N]
@@ -406,7 +416,21 @@ To run these checks without upgrading, use `--dry-run --dist-upgrade`; it exits 
 1. Minimal upgrade: `apt-get upgrade --without-new-pkgs` (no new packages, no removals)
 2. Full upgrade: `apt-get full-upgrade`
 
+As the release notes point out, apt sometimes can't work out the full upgrade until the minimal upgrade has run. If so, the check before the prompt only warns, and the space and resolver check runs again between the two steps. If apt still can't work it out then, the run stops before the full upgrade, and you can resume once it's fixed (see [Interrupted upgrades](#interrupted-upgrades)).
+
 The rest of the run (Flatpak, cache, kernel cleanup, firmware, hooks) then continues as usual. The new release's kernel usually brings a firmware sync with it.
+
+Hooks see `IS_DIST_UPGRADE=true` during `--dist-upgrade` runs, so a `pre.d` hook can take a snapshot (Timeshift, btrfs, ZFS) only before release upgrades:
+
+```bash
+#!/bin/bash
+# /etc/apt-up.d/pre.d/10-critical-snapshot
+[ "${IS_DIST_UPGRADE:-false}" = "true" ] || exit 0
+[ "${IS_DRY_RUN:-false}" = "true" ] && exit 0
+timeshift --create --comments "before apt-up --dist-upgrade"
+```
+
+Naming it `NN-critical-*` aborts the run if the snapshot fails.
 
 ### Afterwards
 
@@ -420,10 +444,13 @@ A summary is printed at the very end of the run, so it doesn't scroll away:
 [IMPORTANT] Reboot soon: kernel 6.12.57+deb13-amd64 was loaded before the upgrade.
 [WARNING] New config versions not installed (you kept yours); review and merge:
             /etc/ssh/sshd_config.dpkg-dist
-[WARNING] Archives still on trixie: Debian Backports, Docker
+[WARNING] Archives still on trixie: deb-multimedia
+[WARNING] Left at versions newer than the new release's (built for the old one):
+            libfoo1 2.0-1~bpo13+1 (available: 1.5-2)
 [INFO] Installed but in no configured archive (2); remove what you don't need:
-         libfoo1 python3.13
+         python3.13 libbar2
 [INFO] 2 packages are no longer needed: apt-get autoremove
+[INFO] 14 removed packages left their config files behind; review with: apt list '?config-files'
 ```
 
 If the upgrade fails partway, the summary says so instead and tells you not to reboot until it's finished.
@@ -445,9 +472,20 @@ While an upgrade is unfinished, normal runs refuse to start. If your sources no 
 
 An upgrade started outside apt-up (plain `apt full-upgrade`) leaves no record. If `/etc/os-release` already reports the new release and dpkg or apt report problems, apt-up gives you the commands to finish the upgrade by hand instead of saying there's nothing to do.
 
+### Ubuntu and Linux Mint
+
+The vendors' own upgraders (`do-release-upgrade`, `mintupgrade`) wrap the same sources change and full upgrade in more machinery. apt-up takes the plain route with the same checks as on Debian, and says what it leaves out:
+
+- **Ubuntu:** `do-release-upgrade` also disables PPAs, which apt-up leaves to you and lists, and it applies per-release fixes from its `DistUpgradeQuirks` list. apt-up links that list in the preflight so you can see whether anything applies to the machine. The supported paths are enforced: to the next release, or from an LTS to the next LTS.
+- **Linux Mint and LMDE:** a Mint release is identified by both codenames, Mint's own and its Ubuntu (or Debian) base, and is shown as e.g. `zena (noble)`. Mint's archive also carries its version (`v=22.3`), and the major number is the series.
+  - **Point releases** (22.2 → 22.3) change only the Mint codename and stay in the same series. They're ordinary updates, like Debian point releases: change the codename and run apt-up as usual, or use `--dist-upgrade` for the checks and summary.
+  - **Major releases** (22.3 → 23) change the series and the base together. apt-up stops if only one half moved, whether the Ubuntu entries were updated without Mint's or the other way round. It also stops if you skip a series. Mint supports major upgrades only from the last point release of a series.
+  - Some third-party repos name their suites after Mint's codename rather than Ubuntu's (XanMod does). The archive list checks against both, so those are flagged too.
+  - Where `mintupgrade` downgrades packages that are newer than the new release, apt-up lists them with the command to do it, and leaves the choice to you.
+
 ### Normal runs and new releases
 
-A normal run won't change releases, and won't run on top of an unfinished release upgrade. If apt starts targeting a newer release than the installed one, the run stops with an error rather than letting `aptitude full-upgrade` do an unplanned release upgrade. That happens if you edited your sources but ran plain `apt-up`, or if your sources use a suite alias like `stable` and the alias moved to a new release. Run `--dist-upgrade` when you're ready, or name your current release instead of the alias.
+A normal run won't change releases, and won't run on top of an unfinished release upgrade. If apt starts targeting a newer release than the installed one, the run stops with an error rather than letting `aptitude full-upgrade` do an unplanned release upgrade. That happens if you edited your sources but ran plain `apt-up`, or if your sources use a suite alias like `stable` and the alias moved to a new release. Run `--dist-upgrade` when you're ready, or name your current release instead of the alias. Linux Mint point releases are the exception, as above.
 
 ## Example Run
 Here's what it looks like in action: a new kernel arrives, the old one is cleaned up, firmware is refreshed to go with it, then a custom hook script runs:
@@ -555,7 +593,7 @@ How hooks are run:
 - Every executable file directly inside each directory runs, in lexical order. Prefix names with `NN-` to control the sequence (e.g. `10-snapshot`, `50-ge-proton`).
 - Hooks named `NN-critical-*` (e.g. `00-critical-check`) abort the whole run if they exit non-zero; the failure hooks then run. Other hooks that fail produce a warning and the run continues.
 - Hooks run with stdin redirected from `/dev/null`, so they must not wait for input.
-- Anything in `EXPORT_VARS` (see `/etc/apt-up.conf`) is exported to hooks, along with `IS_DRY_RUN=true` during dry runs.
+- Anything in `EXPORT_VARS` (see `/etc/apt-up.conf`) is exported to hooks, along with `IS_DRY_RUN=true` during dry runs and `IS_DIST_UPGRADE=true` during `--dist-upgrade` runs.
 
 Hooks run in dry-run mode by default with `IS_DRY_RUN=true` exported — implement it in your hook to skip side effects gracefully. See [Dry-Run Mode > Hook Scripts](#hook-scripts) for full details.
 
@@ -583,6 +621,7 @@ apt-up --dry-run --dist-upgrade --no-interactive --no-hooks \
 | `/var/cache/linux-firmware/` | Shallow linux-firmware git clone |
 | `/lib/firmware/updates/` | Installed upstream firmware (managed by apt-up) |
 | `/var/lib/apt-up/` | State: installed firmware commit, kernels at last firmware sync, unfinished release upgrade |
+| `/var/backups/apt-up/` | Archived configs: anything apt-up replaces or purges, under its original path plus a timestamp (root-only) |
 | `/var/log/apt-up.log` | Log file (when `ENABLE_LOGGING=true`) |
 | `/run/apt-up.lock` | Run lock |
 
