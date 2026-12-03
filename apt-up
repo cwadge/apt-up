@@ -1387,7 +1387,11 @@ Release_Label ()
 Apt_Release_Codenames ()
 {
 	{ "$APTCACHEBIN" policy 2>/dev/null || true; } | awk '
-		/^[[:space:]]*-?[0-9]+[[:space:]]/ { prio = $1; next }
+		/^[[:space:]]*-?[0-9]+[[:space:]]/ {
+			prio = $1
+			host = $2; sub(/^[a-z+]+:\/\//, "", host); sub(/\/.*/, "", host)
+			next
+		}
 		sub(/^[[:space:]]*release[[:space:]]+/, "") {
 			o = l = n = v = ""
 			k = split($0, f, ",")
@@ -1397,7 +1401,10 @@ Apt_Release_Codenames ()
 				else if (f[i] ~ /^n=/) n = substr(f[i], 3)
 				else if (f[i] ~ /^v=/) v = substr(f[i], 3)
 			}
+			# Some vendor repos (XanMod among them) publish neither Origin nor
+			# Label; name those by host.
 			if (o == "") o = l
+			if (o == "") o = host
 			sub(/-.*/, "", n)
 			if (o != "" && n != "") print o "\t" n "\t" prio "\t" v
 		}' | LC_ALL=C sort -u
@@ -1717,7 +1724,11 @@ Archive_Report ()
 		# File 1, apt-cache policy: map each "URL suite/component arch Packages"
 		# source to the origin its release line names.
 		FNR == NR {
-			if (match($0, /^ *-?[0-9]+ /)) { key = substr($0, RLENGTH + 1); next }
+			if (match($0, /^ *-?[0-9]+ /)) {
+				key = substr($0, RLENGTH + 1)
+				host = key; sub(/ .*/, "", host); sub(/^[a-z+]+:\/\//, "", host); sub(/\/.*/, "", host)
+				next
+			}
 			if (sub(/^[[:space:]]*release[[:space:]]+/, "")) {
 				org = l = n = ""
 				k = split($0, f, ",")
@@ -1727,6 +1738,7 @@ Archive_Report ()
 					else if (f[i] ~ /^n=/) n = substr(f[i], 3)
 				}
 				if (org == "") org = l
+				if (org == "" && key !~ /^\//) org = host
 				if (key != "" && org != "" && org != o && org != d) {
 					origin_of[key] = org
 					known[org] = 1
