@@ -10,7 +10,7 @@ Built with flexibility and extensibility in mind, it supports colored output, in
 
 - **System Updates:** Runs `aptitude full-upgrade` for packages.
 
-- **Distribution Upgrades:** Optional major version upgrade using `apt full-upgrade` (per the Debian upgrade guide).
+- **Release Upgrades:** `--dist-upgrade` checks the machine first (target release, disk space, held packages, stray third-party sources, SSH without tmux), then upgrades the way the Debian release notes describe. Interactive only. Normal runs never cross into a new release, even when a `stable` alias moves.
 
 - **Dry-Run Mode:** Preview all changes without modifying the system.
 
@@ -92,7 +92,6 @@ sudo apt-up --no-interactive
 --no-interactive     Run without user interaction
 --no-firmware        Skip firmware updates
 --no-update-system   Skip system package updates
---no-dist-upgrade    Skip distribution upgrade
 --no-flatpak         Skip Flatpak updates (and Flatpak cleanup)
 --no-flatpak-cleanup Skip removing unused Flatpak runtimes
 --no-kernel-cleanup  Skip removal of old kernels
@@ -103,7 +102,9 @@ sudo apt-up --no-interactive
 --firmware-on-kernel Update firmware when a kernel was installed since the
                      last firmware sync (default)
 --update-system      Update system packages
---dist-upgrade       Perform distribution upgrade (uses apt instead of aptitude)
+--dist-upgrade       Upgrade to a new release after checking the system first.
+                     Interactive only; point your apt sources at the new
+                     release before running it.
 --update-flatpak     Perform Flatpak updates
 --flatpak-cleanup    Remove unused Flatpak runtimes after updating
 --kernel-cleanup     Remove old kernels and headers
@@ -150,6 +151,7 @@ With `--no-interactive` (or `INTERACTIVE=false` in the config), apt-up:
 
 - answers package manager prompts automatically, and keeps your existing config files when a package ships a new version of one (`--force-confdef --force-confold`);
 - lists unused Flatpak runtimes instead of removing them if any user has per-user Flatpak apps (see [Flatpak Cleanup](#flatpak-cleanup));
+- never upgrades to a new release: if apt suddenly targets one (edited sources, or a `stable` alias moving on release day), the run stops with an error instead;
 - runs at reduced CPU and I/O priority (`NICE_LEVEL`, `IONICE_CLASS`, `IONICE_LEVEL`);
 - prints plain text without color codes when output isn't a terminal, so cron mail and logs stay readable;
 - refuses to start if another apt-up run is already in progress.
@@ -207,7 +209,7 @@ Every other versioned kernel image is purged along with its headers, including t
 
 Preview all changes before committing to them with `--dry-run`. This mode shows what would happen without modifying your system.
 
-**Important:** Dry-run mode **does** download package lists (via `apt update` / `aptitude update`) to show accurate information about available updates. This is necessary to provide meaningful previews. However, no packages are installed, removed, or upgraded, and nothing else on the system is changed.
+**Important:** Dry-run mode **does** download package lists (via `aptitude update`, or `apt-get update` for release upgrades) to show accurate information about available updates. This is necessary to provide meaningful previews. However, no packages are installed, removed, or upgraded, and nothing else on the system is changed.
 
 ### What Gets Checked
 
@@ -217,7 +219,7 @@ Preview all changes before committing to them with `--dry-run`. This mode shows 
 - **Firmware:** Compares the installed firmware against the upstream repository without downloading it (in the default `kernel` mode, when a kernel is pending or was installed since the last sync)
 - **Kernel Cleanup:** Lists old kernels and headers that would be removed with size estimates
 - **Cache Cleaning:** Shows the current cache size that would be freed
-- **Distribution Upgrades:** Downloads package lists, then simulates the upgrade process (using `apt -s`)
+- **Release Upgrades:** Downloads package lists, runs the same pre-upgrade checks as a real run, then simulates the upgrade (using `apt-get -s`) and lists what it would remove
 
 ### Usage
 
@@ -228,7 +230,7 @@ sudo apt-up --dry-run
 
 Dry-run for specific operations:
 ```bash
-# Preview distribution upgrade
+# Preview a release upgrade
 sudo apt-up --dry-run --dist-upgrade
 
 # Check kernel cleanup only
@@ -357,65 +359,78 @@ The following packages will be upgraded:
 ╚════════════════════════════════════════════════════════════════╝
 ```
 
-## Distribution Upgrades
+## Release Upgrades
 
-**apt-up** can perform major distribution version upgrades using the `--dist-upgrade` option. This feature uses `apt full-upgrade` instead of `aptitude full-upgrade`, per the Debian upgrade guide.
+`--dist-upgrade` moves the system to a new release, for example Debian trixie → forky. Point your apt sources at the new release first, then run:
 
-### Important Notes
-
-- Distribution upgrades are **disabled by default** for safety
-- This feature works with any Debian-based distribution (Debian, Ubuntu, Mint, etc.)
-- **Always point your apt sources at the new release before running.** apt-up warns if they still reference the release that's currently installed.
-- The upgrade process can take considerable time and may require manual intervention
-
-### Preparation Steps
-
-Before performing a distribution upgrade:
-
-1. **Backup your system and important data**
-2. **Update your apt sources** to the new release codename (e.g., trixie → forky, jammy → noble). Depending on your system they live in `/etc/apt/sources.list.d/*.sources` (deb822 format, `Suites:` lines) and/or `/etc/apt/sources.list`:
-   ```bash
-   sudo nano /etc/apt/sources.list.d/debian.sources
-   ```
-3. **Review the release notes for your distribution**
-4. **Ensure adequate disk space** (check with `df -h`)
-5. **Consider running from a terminal multiplexer** (tmux or screen) for stability
-
-### Usage
-
-Interactive mode (recommended):
 ```bash
 sudo apt-up --dist-upgrade
 ```
 
-Non-interactive mode (for automation; existing config files are kept on conflicts):
-```bash
-sudo apt-up --dist-upgrade --no-interactive
+It runs interactively only. A release upgrade can stop to ask about config files, services and removals, so `--dist-upgrade` refuses to run with `--no-interactive` (a `--dry-run` preview can still run unattended). It's also command-line only: `ENABLE_DIST_UPGRADE` in the config file is ignored.
+
+On Debian it follows the release notes' procedure, using `apt-get`. Ubuntu and Linux Mint have their own upgraders (`do-release-upgrade`, `mintupgrade`) that handle transitions a plain full-upgrade skips, so apt-up sends you to those instead. Debian testing and sid don't have releases to upgrade between.
+
+### Before anything changes
+
+After refreshing the package lists, apt-up works out which release apt now targets, from apt's own view of your sources (both `.list` and deb822 `.sources`, pinning included), and checks the machine. It stops if:
+
+- the sources still target the installed release, so there's nothing to upgrade to;
+- the distro's own entries disagree, e.g. main points at the new release but security doesn't;
+- dpkg reports an unfinished or broken earlier run (`dpkg --audit`);
+- apt can't work out the upgrade, or there isn't enough disk space for it.
+
+It warns about:
+
+- other archives (backports, third-party repos) still on the old release;
+- held packages;
+- running over SSH outside tmux/screen, where a dropped connection would interrupt dpkg.
+
+Then it asks once, naming the transition:
+
+```
+[INFO] Release:  Debian GNU/Linux 13 (trixie) → forky
+[INFO] Space:    1,840 MB to download, 4,210 MB more once installed; 33GB free on /
+[WARNING] Other archives still on trixie: Debian Backports, Docker
+          Point them at forky or disable them before upgrading.
+[WARNING] Held packages won't be upgraded and can block the upgrade: nvidia-driver
+[INFO] Back up first, and read the release notes: https://www.debian.org/releases/forky/releasenotes
+
+==> Upgrade trixie → forky? [y/N]
 ```
 
-Enable in config file:
-```bash
-# In /etc/apt-up.conf, uncomment:
-ENABLE_DIST_UPGRADE=true
+To run these checks without upgrading, use `--dry-run --dist-upgrade`; it exits `2` if a real run would stop (see [Exit Status](#exit-status)).
+
+### The upgrade
+
+1. Minimal upgrade: `apt-get upgrade --without-new-pkgs` (no new packages, no removals)
+2. Full upgrade: `apt-get full-upgrade`
+
+The rest of the run (Flatpak, cache, kernel cleanup, firmware, hooks) then continues as usual. The new release's kernel usually brings a firmware sync with it.
+
+### Afterwards
+
+A summary is printed at the very end of the run, so it doesn't scroll away:
+
+```
+╔════════════════════════════════════════════════════════════════╗
+║                    Release upgrade summary                     ║
+╚════════════════════════════════════════════════════════════════╝
+[INFO] Upgraded trixie → forky: Debian GNU/Linux 14 (forky)
+[IMPORTANT] Reboot soon: kernel 6.12.57+deb13-amd64 was loaded before the upgrade.
+[WARNING] New config versions not installed (you kept yours); review and merge:
+            /etc/ssh/sshd_config.dpkg-dist
+[WARNING] Archives still on trixie: Debian Backports, Docker
+[INFO] Installed but in no configured archive (2); remove what you don't need:
+         libfoo1 python3.13
+[INFO] 2 packages are no longer needed: apt-get autoremove
 ```
 
-### What It Does
+If the upgrade fails partway, the summary says so instead and tells you not to reboot until `apt-get -f install && apt-get full-upgrade` has finished it.
 
-The distribution upgrade process:
-1. Checks your apt sources (`sources.list` and `sources.list.d/`, both formats)
-2. Provides warnings and pre-upgrade checklist
-3. Updates package lists from new repositories
-4. Performs minimal upgrade (`apt upgrade`)
-5. Performs full upgrade (`apt full-upgrade`)
-6. Provides post-upgrade recommendations
+### Normal runs and new releases
 
-### Post-Upgrade
-
-After a successful upgrade:
-- Reboot the system when convenient
-- Review system logs for errors
-- Remove obsolete packages: `sudo apt autoremove`
-- Verify critical services are running
+A normal run won't change releases. If apt starts targeting a newer release than the installed one, the run stops with an error rather than letting `aptitude full-upgrade` do an unplanned release upgrade. That happens if you edited your sources but ran plain `apt-up`, or if your sources use a suite alias like `stable` and the alias moved to a new release. Run `--dist-upgrade` when you're ready, or name your current release instead of the alias.
 
 ## Example Run
 Here's what it looks like in action: a new kernel arrives, the old one is cleaned up, firmware is refreshed to go with it, then a custom hook script runs:
@@ -526,6 +541,21 @@ How hooks are run:
 - Anything in `EXPORT_VARS` (see `/etc/apt-up.conf`) is exported to hooks, along with `IS_DRY_RUN=true` during dry runs.
 
 Hooks run in dry-run mode by default with `IS_DRY_RUN=true` exported — implement it in your hook to skip side effects gracefully. See [Dry-Run Mode > Hook Scripts](#hook-scripts) for full details.
+
+## Exit Status
+
+| Code | Meaning |
+| ---- | ------- |
+| `0`  | Success |
+| `1`  | Error, or a real run aborted (failure hooks have run) |
+| `2`  | `--dry-run` found a check that would stop a real run |
+
+A dry run doesn't stop at a blocking check. It finishes the preview, lists what would have stopped a real run, then exits `2`. That makes it usable as a pre-check from cron, CI, or a fleet playbook, e.g. to check for a release upgrade without touching anything but package lists:
+
+```bash
+apt-up --dry-run --dist-upgrade --no-interactive --no-hooks \
+       --no-flatpak --no-cache-clean --no-kernel-cleanup --no-firmware
+```
 
 ## Files
 

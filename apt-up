@@ -31,7 +31,7 @@ FIRMWARE_GIT_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux
 # new boot target anyway, so the firmware it will load is refreshed with it.
 ENABLE_FIRMWARE_UPDATE=kernel
 ENABLE_SYSTEM_UPDATE=true
-ENABLE_DIST_UPGRADE=false
+ENABLE_DIST_UPGRADE=false         # set only by --dist-upgrade; ignored in the config
 ENABLE_FLATPAK_UPDATE=true
 ENABLE_FLATPAK_CLEANUP=true        # remove unused runtimes after the Flatpak update
 FLATPAK_CLEANUP_WITH_USER_APPS=false
@@ -73,8 +73,9 @@ LOCK_FILE="/run/apt-up.lock"
 # Leave blank for auto-detection:
 DPKGBIN=""
 DPKGQUERYBIN=""
-APTBIN=""
 APTGETBIN=""
+APTCACHEBIN=""
+APTMARKBIN=""
 APTITUDEBIN=""
 FLATPAKBIN=""
 GITBIN=""
@@ -90,6 +91,11 @@ CURRENT_STEP="starting up"
 FW_STAGE=""               # in-progress firmware staging dir, removed on exit
 FW_CLONE_TMP=""           # in-progress git clone, removed on exit
 FIRMWARE_LEGACY=false     # set by Firmware_Section before anything is cloned
+UPGRADE_STARTED=""        # stamp file created when a release upgrade began
+UPGRADE_FROM=""           # codename before the release upgrade
+UPGRADE_TO=""             # codename the release upgrade targets
+UPGRADE_DONE=false        # full-upgrade finished
+DRY_RUN_STOPS=()          # checks a real run would have stopped at (dry-run exits 2)
 
 ## FUNCTIONS ##
 Init_Colors ()
@@ -159,6 +165,9 @@ Error_Handler ()
 	IN_ERROR_HANDLER=1
 	cecho "[FATAL] Script aborted while $CURRENT_STEP." boldred
 	echo
+	if [ -n "$UPGRADE_STARTED" ]; then
+		Release_Upgrade_Summary
+	fi
 	if [ "$ENABLE_HOOKS" = "true" ]; then
 		Run_Hooks "fail"
 	fi
@@ -168,6 +177,14 @@ Error_Handler ()
 Bypass_Handler ()
 {
 	: # Miss the error handler and continue silently
+}
+
+# Dry-run stand-in for Error_Handler at a check that would stop a real run:
+# note it and keep previewing. The run exits 2 at the end.
+Dry_Run_Stop ()
+{
+	cecho "[DRY-RUN] A real run would stop here." cyan
+	DRY_RUN_STOPS+=("${STOP_REASON:-while $CURRENT_STEP}")
 }
 
 Warn_Handler ()
@@ -183,6 +200,9 @@ Cleanup_On_Exit ()
 	fi
 	if [ -n "$FW_CLONE_TMP" ] && [ -d "$FW_CLONE_TMP" ]; then
 		rm -rf "$FW_CLONE_TMP"
+	fi
+	if [ -n "$UPGRADE_STARTED" ] && [ -f "$UPGRADE_STARTED" ]; then
+		rm -f "$UPGRADE_STARTED"
 	fi
 }
 
@@ -213,7 +233,6 @@ Options:
   --no-interactive     Run without user interaction
   --no-firmware        Skip firmware updates
   --no-update-system   Skip system package updates
-  --no-dist-upgrade    Skip distribution upgrade
   --no-flatpak         Skip Flatpak updates (and Flatpak cleanup)
   --no-flatpak-cleanup Skip removing unused Flatpak runtimes
   --no-kernel-cleanup  Skip removal of old kernels
@@ -224,7 +243,9 @@ Options:
   --firmware-on-kernel Update firmware when a kernel was installed since the
                        last firmware sync (default)
   --update-system      Update system packages
-  --dist-upgrade       Perform distribution upgrade (uses apt instead of aptitude)
+  --dist-upgrade       Upgrade to a new release after checking the system first.
+                       Interactive only; point your apt sources at the new
+                       release before running it.
   --update-flatpak     Perform Flatpak updates
   --flatpak-cleanup    Remove unused Flatpak runtimes after updating
   --kernel-cleanup     Remove old kernels and headers
@@ -234,6 +255,12 @@ Options:
   --dry-run-hooks      Run hook scripts in dry-run mode (default; IS_DRY_RUN=true is exported)
   --no-dry-run-hooks   List hooks in dry-run mode but do not execute them
   --help               Display this help message
+
+Exit status:
+  0  success
+  1  error, or a real run aborted
+  2  --dry-run found a check that would stop a real run (e.g. --dist-upgrade
+     preflight, or a normal run whose apt sources now target a new release)
 
 Maintenance actions (run instead of an update):
   --install            Create the config file, hook directories and sample hook
@@ -323,6 +350,12 @@ Load_Config() {
 			cecho "[ERROR] $CONFIG_FILE could not be loaded. Fix it, or restore defaults with --reset-config." red
 			Error_Handler
 		}
+		# Release upgrades are a one-off, chosen on the command line. Older
+		# configs could switch them on permanently; that's ignored now.
+		if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
+			cecho "[WARNING] ENABLE_DIST_UPGRADE in $CONFIG_FILE is ignored; use 'apt-up --dist-upgrade' instead." boldyellow
+		fi
+		ENABLE_DIST_UPGRADE=false
 	else
 		cecho "[INFO] No configuration file found at $CONFIG_FILE, using defaults" cyan
 	fi
@@ -337,6 +370,12 @@ Validate_Config() {
 			Error_Handler
 			;;
 	esac
+	# Dry runs only simulate, so they may run unattended.
+	if [ "$ENABLE_DIST_UPGRADE" = "true" ] && [ "$INTERACTIVE" != "true" ] && [ "$DRY_RUN" != "true" ]; then
+		cecho "[FATAL] --dist-upgrade only runs interactively; release upgrades shouldn't run unattended." red
+		cecho "        Run 'apt-up --dist-upgrade --interactive' from a terminal (inside tmux or screen over SSH)." red
+		exit 1
+	fi
 }
 
 Default_Config_Text() {
@@ -386,9 +425,8 @@ FIRMWARE_GIT_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux
 # remove it.
 ENABLE_FIRMWARE_UPDATE=kernel
 ENABLE_SYSTEM_UPDATE=true
-# ENABLE_DIST_UPGRADE=true   # WARNING: Only enable when performing major version upgrades
-			     # Point your apt sources at the new release first
-			     # Uses 'apt full-upgrade' instead of 'aptitude full-upgrade'
+# Release upgrades aren't configured here: run 'apt-up --dist-upgrade' from a
+# terminal when you're ready. Normal runs refuse to cross into a new release.
 ENABLE_FLATPAK_UPDATE=true
 # After updating Flatpaks, remove runtimes and extensions in the system
 # installation that no installed app uses anymore ('flatpak uninstall --unused').
@@ -614,8 +652,9 @@ Detect_Bin_Paths ()
 	if [ -z "$DPKGBIN" ];            then DPKGBIN="$(command -v dpkg 2>/dev/null || true)"; fi
 	if [ -z "$DPKGQUERYBIN" ];       then DPKGQUERYBIN="$(command -v dpkg-query 2>/dev/null || true)"; fi
 	if [ -z "$APTITUDEBIN" ];        then APTITUDEBIN="$(command -v aptitude 2>/dev/null || true)"; fi
-	if [ -z "$APTBIN" ];             then APTBIN="$(command -v apt 2>/dev/null || true)"; fi
 	if [ -z "$APTGETBIN" ];          then APTGETBIN="$(command -v apt-get 2>/dev/null || true)"; fi
+	if [ -z "$APTCACHEBIN" ];        then APTCACHEBIN="$(command -v apt-cache 2>/dev/null || true)"; fi
+	if [ -z "$APTMARKBIN" ];         then APTMARKBIN="$(command -v apt-mark 2>/dev/null || true)"; fi
 	if [ -z "$FLATPAKBIN" ];         then FLATPAKBIN="$(command -v flatpak 2>/dev/null || true)"; fi
 	if [ -z "$GITBIN" ];             then GITBIN="$(command -v git 2>/dev/null || true)"; fi
 	if [ -z "$UPDATEINITRAMFSBIN" ]; then UPDATEINITRAMFSBIN="$(command -v update-initramfs 2>/dev/null || true)"; fi
@@ -646,19 +685,12 @@ Sanity_Check ()
 		cecho "[ERROR] dpkg/dpkg-query not found. Is this really a Debian-based system?" red
 		sane=false
 	fi
-	if [ ! -x "$APTGETBIN" ]; then
-		cecho "[ERROR] apt-get not found. Is this really a Debian-based system?" red
+	if [ ! -x "$APTGETBIN" ] || [ ! -x "$APTCACHEBIN" ]; then
+		cecho "[ERROR] apt-get/apt-cache not found. Is this really a Debian-based system?" red
 		sane=false
 	fi
 	if [ "$sane" = "false" ]; then
 		Error_Handler
-	fi
-	if [ ! -x "$APTBIN" ]; then
-		if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
-			cecho "[ERROR] apt binary not found; distribution upgrades need it." red
-			Error_Handler
-		fi
-		cecho "[WARNING] apt binary not found; distribution upgrades will not be available." boldyellow
 	fi
 	if [ "$ENABLE_FLATPAK_UPDATE" = "true" ] && [ ! -x "$FLATPAKBIN" ]; then
 		cecho "[INFO] flatpak is not installed, skipping flatpak updates." cyan
@@ -1213,156 +1245,488 @@ Kernel_Cleanup ()
 	"$APTITUDEBIN" "${APT_UNATTENDED[@]}" purge "${PACKAGES_TO_REMOVE[@]}" || Warn_Handler
 }
 
-## DIST UPGRADE ##
-# Sets SOURCES_CODENAME and SOURCES_STALE. Returns 1 if no apt sources exist.
-# Handles both one-line (.list) and deb822 (.sources) formats.
-Check_Upgrade_Sources ()
+## RELEASE DETECTION ##
+# Sets RELEASE_ID, RELEASE_NAME, RELEASE_ORIGIN (the apt origin of the distro's
+# own archive), RELEASE_CODENAME and RELEASE_STABLE. RELEASE_STABLE is false on
+# Debian testing/sid: they ship no VERSION_ID, and report the testing codename
+# while apt says sid. Returns 1 when the release can't be identified.
+Detect_Installed_Release ()
 {
-	local f
-	local -a files=()
-	for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-		if [ -f "$f" ]; then
-			files+=("$f")
-		fi
-	done
-	if [ "${#files[@]}" -eq 0 ]; then
+	local -a f=()
+	RELEASE_ID=""
+	RELEASE_NAME=""
+	RELEASE_ORIGIN=""
+	RELEASE_CODENAME=""
+	RELEASE_STABLE=false
+	if [ ! -r /etc/os-release ]; then
 		return 1
 	fi
-	SOURCES_CODENAME=""
-	SOURCES_STALE=false
-	if [ -r /etc/os-release ]; then
-		# shellcheck disable=SC1091
-		SOURCES_CODENAME=$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}") || SOURCES_CODENAME=""
+	# shellcheck disable=SC1091
+	mapfile -t f < <(. /etc/os-release && printf '%s\n' "${ID:-}" "${VERSION_ID:-}" "${VERSION_CODENAME:-}" \
+		"${UBUNTU_CODENAME:-}" "${DEBIAN_CODENAME:-}" "${PRETTY_NAME:-}")
+	RELEASE_ID="${f[0]:-}"
+	if [ -n "${f[1]:-}" ]; then
+		RELEASE_STABLE=true
 	fi
-	# Heuristic: a release upgrade needs sources pointed away from the release
-	# that's installed now. Sources using suite aliases (stable) won't trigger it.
-	if [ -n "$SOURCES_CODENAME" ] && grep -qsE "^[^#]*\\<${SOURCES_CODENAME}\\>" "${files[@]}"; then
-		SOURCES_STALE=true
+	# Mint and other Ubuntu derivatives are judged by their Ubuntu base, LMDE
+	# by its Debian base.
+	if [ "$RELEASE_ID" = "debian" ]; then
+		RELEASE_ORIGIN="Debian"
+		RELEASE_CODENAME="${f[2]:-}"
+	elif [ -n "${f[3]:-}" ]; then
+		RELEASE_ORIGIN="Ubuntu"
+		RELEASE_CODENAME="${f[3]}"
+	elif [ -n "${f[4]:-}" ]; then
+		RELEASE_ORIGIN="Debian"
+		RELEASE_CODENAME="${f[4]}"
+	fi
+	RELEASE_NAME="${f[5]:-$RELEASE_ID $RELEASE_CODENAME}"
+	if [ -z "$RELEASE_CODENAME" ]; then
+		return 1
 	fi
 	return 0
 }
 
-Dist_Upgrade_Checklist ()
+# Every archive in apt's package lists as "origin<TAB>codename<TAB>priority",
+# with suite suffixes (-security, -updates, -backports) stripped. Reads apt's
+# view rather than the sources files, so one-line and deb822 formats, disabled
+# stanzas, suite aliases like 'stable' and pinning are all already resolved.
+# Only as fresh as the last 'apt-get update'.
+Apt_Release_Codenames ()
 {
-	local prefix="$1"
-	cecho "$prefix Before running a distribution upgrade, you should:" cyan
-	cecho "$prefix   1. Point your apt sources (sources.list / *.sources) at the new release" cyan
-	cecho "$prefix   2. Backup your system and important data" cyan
-	cecho "$prefix   3. Review the release notes for your distribution" cyan
-	cecho "$prefix   4. Ensure you have adequate disk space" cyan
-	cecho "$prefix   5. Consider running from a terminal multiplexer (tmux/screen)" cyan
-	echo
+	{ "$APTCACHEBIN" policy 2>/dev/null || true; } | awk '
+		/^[[:space:]]*-?[0-9]+[[:space:]]/ { prio = $1; next }
+		sub(/^[[:space:]]*release[[:space:]]+/, "") {
+			o = l = n = ""
+			k = split($0, f, ",")
+			for (i = 1; i <= k; i++) {
+				if (f[i] ~ /^o=/) o = substr(f[i], 3)
+				else if (f[i] ~ /^l=/) l = substr(f[i], 3)
+				else if (f[i] ~ /^n=/) n = substr(f[i], 3)
+			}
+			if (o == "") o = l
+			sub(/-.*/, "", n)
+			if (o != "" && n != "") print o "\t" n "\t" prio
+		}' | LC_ALL=C sort -u
+}
+
+# Codenames of the distro's own archives at the highest pin priority among them:
+# what a full-upgrade will actually move to. Archives pinned below it (testing
+# at 100 on a stable box, or anything outranked by APT::Default-Release) don't
+# count.
+Release_Targets ()
+{
+	Apt_Release_Codenames | awk -F'\t' -v o="$RELEASE_ORIGIN" '
+		$1 == o {
+			p = $3 + 0
+			if (!($2 in best) || p > best[$2]) best[$2] = p
+			if (!seen || p > max) { max = p; seen = 1 }
+		}
+		END { for (n in best) if (best[n] == max) print n }' | LC_ALL=C sort
+}
+
+# Origins of other archives (backports, third-party) on the given codename.
+Release_Others ()
+{
+	Apt_Release_Codenames | awk -F'\t' -v o="$RELEASE_ORIGIN" -v c="$1" '$1 != o && $2 == c { print $1 }' \
+		| LC_ALL=C sort -u
+}
+
+# Sets RELEASE_STATE to same | upgrade | mixed | unknown, and RELEASE_TARGET to
+# the targeted codename(s). Call Detect_Installed_Release first.
+Classify_Release ()
+{
+	local -a targets=()
+	RELEASE_STATE=unknown
+	RELEASE_TARGET=""
+	if [ -z "$RELEASE_ORIGIN" ]; then
+		return 0
+	fi
+	mapfile -t targets < <(Release_Targets)
+	RELEASE_TARGET="${targets[*]}"
+	if [ "${#targets[@]}" -gt 1 ]; then
+		RELEASE_STATE=mixed
+	elif [ "${#targets[@]}" -eq 1 ]; then
+		if [ "${targets[0]}" = "$RELEASE_CODENAME" ]; then
+			RELEASE_STATE=same
+		else
+			RELEASE_STATE=upgrade
+		fi
+	fi
+}
+
+Release_Upgrade_Command ()
+{
+	case "$RELEASE_ID" in
+		ubuntu)    printf '%s\n' "do-release-upgrade" ;;
+		linuxmint) printf '%s\n' "mintupgrade" ;;
+		*)         printf '%s\n' "apt-up --dist-upgrade" ;;
+	esac
+}
+
+# Normal runs must never turn into a release upgrade, whether the sources were
+# edited by hand or a suite alias like 'stable' moved on release day. Sets
+# RELEASE_GUARD_TRIPPED. Needs fresh package lists.
+Release_Guard ()
+{
+	CURRENT_STEP="checking which release apt targets"
+	RELEASE_GUARD_TRIPPED=false
+	STOP_REASON=""
+	if ! Detect_Installed_Release || [ "$RELEASE_STABLE" != "true" ]; then
+		return 0
+	fi
+	Classify_Release
+	case "$RELEASE_STATE" in
+		upgrade)
+			STOP_REASON="apt now targets $RELEASE_TARGET, but $RELEASE_CODENAME is installed"
+			cecho "[ERROR] $STOP_REASON. A normal run won't change releases." red
+			cecho "        To upgrade: $(Release_Upgrade_Command)" red
+			cecho "        To stay on $RELEASE_CODENAME: if your sources use a suite alias such as 'stable', it now" red
+			cecho "        means $RELEASE_TARGET; name $RELEASE_CODENAME instead." red
+			RELEASE_GUARD_TRIPPED=true
+			;;
+		mixed)
+			STOP_REASON="$RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET (installed: $RELEASE_CODENAME)"
+			cecho "[ERROR] Your $STOP_REASON." red
+			cecho "        Point every $RELEASE_ORIGIN entry, security and updates included, at one codename." red
+			RELEASE_GUARD_TRIPPED=true
+			;;
+	esac
+}
+
+## RELEASE UPGRADE ##
+Join ()
+{
+	local sep="$1" out=""
+	shift
+	if [ "$#" -gt 0 ]; then
+		printf -v out "%s${sep//%/%%}" "$@"
+		out="${out%"$sep"}"
+	fi
+	printf '%s\n' "$out"
+}
+
+# apt size strings ("1,840 MB", "512 kB", "0 B") to bytes. apt uses SI units.
+Size_To_Bytes ()
+{
+	awk '{
+		n = $1; gsub(/,/, "", n); m = 1
+		if ($2 == "kB") m = 1e3; else if ($2 == "MB") m = 1e6
+		else if ($2 == "GB") m = 1e9; else if ($2 == "TB") m = 1e12
+		printf "%.0f\n", n * m
+	}' <<< "$1"
+}
+
+Preflight_Stop ()
+{
+	local line first=true
+	for line in "$@"; do
+		if [ "$first" = "true" ]; then
+			STOP_REASON="$line"
+			cecho "[ERROR] $line" red
+			first=false
+		else
+			cecho "        $line" red
+		fi
+	done
+	PREFLIGHT_BLOCKED=true
+}
+
+# Sets SESSION_SSH_BARE=true when running over SSH outside tmux/screen (or
+# similar), where a dropped connection would kill dpkg mid-upgrade. sudo resets
+# SSH_CONNECTION and TMUX but keeps TERM, so check that, then walk the process tree.
+Check_Session ()
+{
+	local pid="$$" comm stat ppid ssh=false
+	SESSION_SSH_BARE=false
+	case "${TERM:-}" in
+		screen*|tmux*) return 0 ;;
+	esac
+	while [ "$pid" -gt 1 ] 2>/dev/null; do
+		comm=$(cat "/proc/$pid/comm" 2>/dev/null) || break
+		case "$comm" in
+			tmux*|screen*|SCREEN*|zellij*|mosh-server*|dtach*|abduco*) return 0 ;;
+			sshd*) ssh=true ;;
+		esac
+		stat=$(cat "/proc/$pid/stat" 2>/dev/null) || break
+		# comm in field 2 may contain spaces ("tmux: server"); fields after it don't.
+		read -r _ ppid _ <<< "${stat##*) }"
+		pid="$ppid"
+	done
+	SESSION_SSH_BARE="$ssh"
+}
+
+# Disk space for the upgrade, from apt's own estimate. Archives land in the apt
+# cache; installed files mostly under /usr. If both share a filesystem, the
+# download and the install have to fit there together.
+Release_Space_Check ()
+{
+	local prefix="$1" out errors dl inst dl_b inst_b
+	local -a lines=()
+	local cache="/var/cache/apt/archives" cache_free usr_free cache_mnt usr_mnt
+	CURRENT_STEP="estimating disk space for the release upgrade"
+	out=$(LC_ALL=C "$APTGETBIN" -o APT::Get::Trivial-Only=true full-upgrade 2>&1) || true
+	errors=$(printf '%s\n' "$out" | awk '/^E: / && !/Trivial Only specified/')
+	if [ -n "$errors" ]; then
+		mapfile -t lines <<< "$errors"
+		Preflight_Stop "apt can't work out the upgrade:" "${lines[@]}"
+		return 0
+	fi
+	dl=$(sed -nE 's#^Need to get ([^/]+)(/.*)? of archives\.$#\1#p' <<< "$out")
+	inst=$(sed -nE 's#^After this operation, (.+) of additional disk space will be used\.$#\1#p' <<< "$out")
+	if [ -z "$dl" ] && [ -z "$inst" ]; then
+		cecho "$prefix Space:    apt gave no size estimate" yellow
+		return 0
+	fi
+	dl="${dl:-0 B}"
+	inst="${inst:-0 B}"
+	dl_b=$(Size_To_Bytes "$dl")
+	inst_b=$(Size_To_Bytes "$inst")
+	cache_free=$(df -B1 --output=avail "$cache" 2>/dev/null | awk 'NR == 2') || cache_free=""
+	usr_free=$(df -B1 --output=avail /usr 2>/dev/null | awk 'NR == 2') || usr_free=""
+	cache_mnt=$(df --output=target "$cache" 2>/dev/null | awk 'NR == 2') || cache_mnt=""
+	usr_mnt=$(df --output=target /usr 2>/dev/null | awk 'NR == 2') || usr_mnt=""
+	if [ -z "$cache_free" ] || [ -z "$usr_free" ]; then
+		cecho "$prefix Space:    $dl to download, $inst more once installed" cyan
+		return 0
+	fi
+	if [ "$cache_mnt" = "$usr_mnt" ]; then
+		cecho "$prefix Space:    $dl to download, $inst more once installed; $(numfmt --to=si --suffix=B "$usr_free") free on $usr_mnt" cyan
+		if [ "$((dl_b + inst_b))" -gt "$usr_free" ]; then
+			Preflight_Stop "Not enough space on $usr_mnt: the upgrade needs about $(numfmt --to=si --suffix=B "$((dl_b + inst_b))")." \
+				"Free some space (old kernels, apt-get clean) and run it again."
+		fi
+	else
+		cecho "$prefix Space:    $dl to download ($(numfmt --to=si --suffix=B "$cache_free") free on $cache_mnt), $inst more once installed ($(numfmt --to=si --suffix=B "$usr_free") free on $usr_mnt)" cyan
+		if [ "$dl_b" -gt "$cache_free" ]; then
+			Preflight_Stop "Not enough space on $cache_mnt for the downloads ($dl)."
+		fi
+		if [ "$inst_b" -gt "$usr_free" ]; then
+			Preflight_Stop "Not enough space on $usr_mnt for the upgraded packages ($inst)."
+		fi
+	fi
+}
+
+# Everything worth knowing before a release upgrade, as facts about this
+# machine. Sets PREFLIGHT_BLOCKED; stops at the first blocking problem that
+# makes later checks meaningless. Needs fresh package lists.
+Release_Preflight ()
+{
+	local prefix="$1" audit
+	local -a holds=() others=() lines=()
+	PREFLIGHT_BLOCKED=false
+	STOP_REASON=""
+	CURRENT_STEP="checking the system before the release upgrade"
+
+	if ! Detect_Installed_Release; then
+		Preflight_Stop "Can't tell which release is installed: /etc/os-release has no usable codename."
+		return 0
+	fi
+	case "$RELEASE_ID" in
+		ubuntu|linuxmint)
+			Preflight_Stop "$RELEASE_NAME upgrades between releases with $(Release_Upgrade_Command), which handles" \
+				"release-specific transitions that a plain full-upgrade skips. Use that instead."
+			return 0
+			;;
+	esac
+	if [ "$RELEASE_STABLE" != "true" ]; then
+		Preflight_Stop "$RELEASE_NAME follows a moving suite (testing/unstable); there's no release to upgrade to." \
+			"A normal apt-up run already keeps it current."
+		return 0
+	fi
+
+	Classify_Release
+	case "$RELEASE_STATE" in
+		unknown)
+			Preflight_Stop "apt's package lists have no $RELEASE_ORIGIN archives. Check your apt sources."
+			return 0
+			;;
+		mixed)
+			Preflight_Stop "Your $RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
+				"Point every $RELEASE_ORIGIN entry, security and updates included, at the new codename."
+			return 0
+			;;
+		same)
+			Preflight_Stop "apt sources still target $RELEASE_CODENAME, the installed release; there's nothing to upgrade to." \
+				"Point the $RELEASE_ORIGIN entries at the new codename, then run --dist-upgrade again."
+			return 0
+			;;
+	esac
+	cecho "$prefix Release:  $RELEASE_NAME → $RELEASE_TARGET" cyan
+
+	audit=$("$DPKGBIN" --audit 2>&1) || true
+	if [ -n "$audit" ]; then
+		mapfile -t lines < <(printf '%s\n' "$audit" | sed '/^$/d' | head -n 15)
+		Preflight_Stop "dpkg reports unfinished or broken packages; fix them first (often: dpkg --configure -a)." "${lines[@]}"
+		return 0
+	fi
+
+	Release_Space_Check "$prefix"
+	if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
+		return 0
+	fi
+
+	mapfile -t others < <(Release_Others "$RELEASE_CODENAME")
+	if [ "${#others[@]}" -gt 0 ]; then
+		cecho "[WARNING] Other archives still on $RELEASE_CODENAME: $(Join ', ' "${others[@]}")" boldyellow
+		cecho "          Point them at $RELEASE_TARGET or disable them before upgrading." boldyellow
+	fi
+	if [ -x "$APTMARKBIN" ]; then
+		mapfile -t holds < <({ "$APTMARKBIN" showhold 2>/dev/null || true; } | sed '/^$/d')
+	fi
+	if [ "${#holds[@]}" -gt 0 ]; then
+		cecho "[WARNING] Held packages won't be upgraded and can block the upgrade: $(Join ' ' "${holds[@]}")" boldyellow
+	fi
+	Check_Session
+	if [ "$SESSION_SSH_BARE" = "true" ]; then
+		cecho "[WARNING] Running over SSH outside tmux/screen; a dropped connection would interrupt dpkg." boldyellow
+	fi
+	if [ "$RELEASE_ORIGIN" = "Debian" ]; then
+		cecho "$prefix Back up first, and read the release notes: https://www.debian.org/releases/$RELEASE_TARGET/releasenotes" cyan
+	else
+		cecho "$prefix Back up first, and read the release notes for $RELEASE_TARGET." cyan
+	fi
 }
 
 Dist_Upgrade ()
 {
-	CURRENT_STEP="performing distribution upgrade"
-	if ! Check_Upgrade_Sources; then
-		cecho "[ERROR] No apt sources found in /etc/apt/sources.list or /etc/apt/sources.list.d/" red
-		Error_Handler
-	fi
-
-	cecho "[WARNING] Distribution upgrade mode enabled" boldyellow
-	cecho "[WARNING] This performs a major version upgrade using 'apt full-upgrade'" boldyellow
-	echo
-	Dist_Upgrade_Checklist "[INFO]"
-
-	if [ "$SOURCES_STALE" = "true" ]; then
-		cecho "[WARNING] Your apt sources still reference the installed release ($SOURCES_CODENAME)." boldyellow
-		cecho "          A release upgrade needs them pointed at the new release first." boldyellow
-		echo
-	fi
-
-	if [ "$INTERACTIVE" = "true" ]; then
-		cecho "[IMPORTANT] Distribution upgrades can take considerable time and may require" boldmagenta
-		cecho "            manual intervention for configuration file conflicts." boldmagenta
-		echo
-		Ask "==> Have you updated your apt sources and are ready to proceed? [y/N] "
-		case "$REPLY" in
-			[yY]|[yY][eE][sS])
-				cecho "[INFO] Proceeding with distribution upgrade..." cyan
-				;;
-			*)
-				cecho "[INFO] Distribution upgrade cancelled by user." cyan
-				cecho "[INFO] Update your apt sources when ready, then run with --dist-upgrade" cyan
-				return 0
-				;;
-		esac
-	else
-		cecho "[WARNING] Running distribution upgrade in non-interactive mode" boldyellow
-		cecho "[WARNING] Conffile conflicts will keep your current files (--force-confold)" boldyellow
-		cecho "[INFO] Consider running interactively for better control" cyan
-	fi
-
+	CURRENT_STEP="updating package lists for the release upgrade"
 	cecho "[INFO] Updating package lists..." cyan
-	"$APTBIN" update || {
-		cecho "[ERROR] Failed to update package lists; check your apt sources" red
+	"$APTGETBIN" update || {
+		cecho "[ERROR] Couldn't update package lists; check your apt sources." red
 		Error_Handler
 	}
 
-	# Per the Debian upgrade guide: perform a minimal upgrade before the full upgrade
-	# to resolve any held-back packages with minimal disruption.
-	cecho "[INFO] Performing minimal upgrade first..." cyan
-	"$APTBIN" "${APT_UNATTENDED[@]}" upgrade || {
-		cecho "[ERROR] Minimal upgrade failed" red
+	Release_Preflight "[INFO]"
+	if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
 		Error_Handler
-	}
-
-	cecho "[INFO] Performing full distribution upgrade..." cyan
-	cecho "[INFO] This may take a considerable amount of time..." cyan
-	"$APTBIN" "${APT_UNATTENDED[@]}" full-upgrade || {
-		cecho "[ERROR] Distribution upgrade failed" red
-		cecho "[ERROR] System may be in an inconsistent state" red
-		cecho "[INFO] Run 'apt --fix-broken install' to attempt recovery" cyan
-		Error_Handler
-	}
-
-	cecho "[INFO] Distribution upgrade completed successfully" boldgreen
+	fi
 	echo
-	cecho "[INFO] Post-upgrade recommendations:" cyan
-	cecho "       1. Reboot the system when convenient" cyan
-	cecho "       2. Review system logs for any errors" cyan
-	cecho "       3. Check for obsolete packages with: apt autoremove" cyan
-	cecho "       4. Verify critical services are running correctly" cyan
+	Ask "==> Upgrade $RELEASE_CODENAME → $RELEASE_TARGET? [y/N] "
+	case "$REPLY" in
+		[yY]|[yY][eE][sS]) ;;
+		*)
+			cecho "[INFO] Release upgrade cancelled." cyan
+			return 0
+			;;
+	esac
+
+	UPGRADE_FROM="$RELEASE_CODENAME"
+	UPGRADE_TO="$RELEASE_TARGET"
+	# Reference file for the conffile scan in the summary; removed on exit.
+	UPGRADE_STARTED=$(mktemp /run/apt-up-upgrade.XXXXXX)
+
+	# The release notes' order: upgrade what can move without new packages or
+	# removals first, then the full upgrade. apt-get's upgrade never adds or
+	# removes packages; --without-new-pkgs just says so.
+	CURRENT_STEP="performing the minimal upgrade"
+	cecho "[INFO] Minimal upgrade (no new packages, no removals)..." cyan
+	"$APTGETBIN" upgrade --without-new-pkgs || {
+		cecho "[ERROR] Minimal upgrade failed." red
+		Error_Handler
+	}
+
+	CURRENT_STEP="upgrading to $UPGRADE_TO"
+	cecho "[INFO] Full upgrade to $UPGRADE_TO..." cyan
+	"$APTGETBIN" full-upgrade || {
+		cecho "[ERROR] Full upgrade failed; the system is partly upgraded." red
+		Error_Handler
+	}
+	UPGRADE_DONE=true
+}
+
+# Printed at the very end of the run (or by Error_Handler), so it isn't
+# scrolled away by the sections that follow the upgrade.
+Release_Upgrade_Summary ()
+{
+	local f autoremove more=""
+	local -a pending=() replaced=() obsolete=() others=()
+	if [ -z "$UPGRADE_STARTED" ]; then
+		return 0
+	fi
+	Print_Header "Release upgrade summary" boldmagenta
+
+	Detect_Installed_Release || true
+	if [ "$UPGRADE_DONE" != "true" ]; then
+		cecho "[ERROR] The upgrade to $UPGRADE_TO didn't finish. Don't reboot until it does:" red
+		cecho "        apt-get -f install && apt-get full-upgrade" red
+	elif [ "$RELEASE_CODENAME" != "$UPGRADE_FROM" ]; then
+		cecho "[INFO] Upgraded $UPGRADE_FROM → $RELEASE_CODENAME: $RELEASE_NAME" boldgreen
+		cecho "[IMPORTANT] Reboot soon: kernel $(uname -r) was loaded before the upgrade." boldmagenta
+	else
+		cecho "[WARNING] /etc/os-release still reports $UPGRADE_FROM; check that the upgrade completed." boldyellow
+	fi
+
+	# dpkg renames files into place, which sets ctime (mtime comes from the
+	# package), so compare ctime against the stamp's mtime.
+	mapfile -t pending < <(find /etc -xdev \( -name '*.dpkg-dist' -o -name '*.ucf-dist' \) \
+		-newercm "$UPGRADE_STARTED" 2>/dev/null | LC_ALL=C sort)
+	mapfile -t replaced < <(find /etc -xdev \( -name '*.dpkg-old' -o -name '*.ucf-old' \) \
+		-newercm "$UPGRADE_STARTED" 2>/dev/null | LC_ALL=C sort)
+	if [ "${#pending[@]}" -gt 0 ]; then
+		cecho "[WARNING] New config versions not installed (you kept yours); review and merge:" boldyellow
+		for f in "${pending[@]}"; do
+			cecho "            $f" boldyellow
+		done
+	fi
+	if [ "${#replaced[@]}" -gt 0 ]; then
+		cecho "[INFO] Configs replaced by the packaged version; your old copies are at:" cyan
+		for f in "${replaced[@]}"; do
+			cecho "         $f" cyan
+		done
+	fi
+
+	# Cleanup advice only makes sense on a finished upgrade.
+	if [ "$UPGRADE_DONE" != "true" ]; then
+		echo
+		return 0
+	fi
+	mapfile -t others < <(Release_Others "$UPGRADE_FROM")
+	if [ "${#others[@]}" -gt 0 ]; then
+		cecho "[WARNING] Archives still on $UPGRADE_FROM: $(Join ', ' "${others[@]}")" boldyellow
+	fi
+
+	mapfile -t obsolete < <({ "$APTITUDEBIN" search --disable-columns -F '%p' '~o' 2>/dev/null || true; } \
+		| sed 's/[[:space:]]*$//;/^$/d' | LC_ALL=C sort)
+	if [ "${#obsolete[@]}" -gt 0 ]; then
+		if [ "${#obsolete[@]}" -gt 15 ]; then
+			more=" ... and $(( ${#obsolete[@]} - 15 )) more (aptitude search '~o')"
+		fi
+		cecho "[INFO] Installed but in no configured archive (${#obsolete[@]}); remove what you don't need:" cyan
+		cecho "         $(Join ' ' "${obsolete[@]:0:15}")$more" cyan
+	fi
+	autoremove=$({ "$APTGETBIN" -s autoremove 2>/dev/null || true; } | awk '/^Remv/ { n++ } END { print n + 0 }')
+	if [ "$autoremove" -gt 0 ]; then
+		cecho "[INFO] $autoremove packages are no longer needed: apt-get autoremove" cyan
+	fi
 	echo
 }
 
 Dist_Upgrade_DryRun ()
 {
-	CURRENT_STEP="simulating distribution upgrade (dry-run)"
-	local upgrade_count remove_count
-	if ! Check_Upgrade_Sources; then
-		cecho "[DRY-RUN] No apt sources found; a real run would abort here" red
+	CURRENT_STEP="simulating the release upgrade (dry-run)"
+	local upgrade_count install_count remove_count
+	local -a removals=()
+	cecho "[DRY-RUN] Downloading latest package lists..." cyan
+	"$APTGETBIN" update || cecho "[DRY-RUN] Could not update package lists (check your apt sources)" yellow
+
+	Release_Preflight "[DRY-RUN]"
+	if [ "$PREFLIGHT_BLOCKED" = "true" ]; then
+		Dry_Run_Stop
 		return 0
 	fi
+	cecho "[DRY-RUN] Would ask: Upgrade $RELEASE_CODENAME → $RELEASE_TARGET? [y/N]" cyan
 
-	cecho "[DRY-RUN] Distribution upgrade simulation mode" boldcyan
-	echo
-	Dist_Upgrade_Checklist "[DRY-RUN]"
-	if [ "$SOURCES_STALE" = "true" ]; then
-		cecho "[DRY-RUN] Apt sources still reference the installed release ($SOURCES_CODENAME)" yellow
+	CURRENT_STEP="simulating the release upgrade (dry-run)"
+	FULL_UPGRADE_SIM=$("$APTGETBIN" -s full-upgrade 2>/dev/null) || Bypass_Handler
+	upgrade_count=$(printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^Inst [^ ]+ \[/ { n++ } END { print n + 0 }')
+	install_count=$(printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^Inst / && !/^Inst [^ ]+ \[/ { n++ } END { print n + 0 }')
+	mapfile -t removals < <(printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^Remv / { print $2 }')
+	remove_count="${#removals[@]}"
+	cecho "[DRY-RUN] Would upgrade $upgrade_count, install $install_count new, remove $remove_count" cyan
+	if [ "$remove_count" -gt 0 ]; then
+		cecho "[DRY-RUN] Removals: $(Join ' ' "${removals[@]}")" cyan
 	fi
-
-	cecho "[DRY-RUN] Downloading latest package lists from configured sources..." cyan
-	"$APTBIN" update || cecho "[DRY-RUN] Could not update package lists (check your apt sources)" yellow
-
-	cecho "[DRY-RUN] Simulating minimal upgrade..." cyan
-	# awk reads all input (no early exit), so nothing upstream dies of SIGPIPE.
-	{ "$APTBIN" -s upgrade 2>/dev/null || true; } | awk '/^(Inst|Remv|Conf)/ && n++ < 10'
-
-	cecho "[DRY-RUN] Simulating full distribution upgrade..." cyan
-	FULL_UPGRADE_SIM=$("$APTBIN" -s full-upgrade 2>/dev/null) || Bypass_Handler
-	printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^(Inst|Remv|Conf)/ && n++ < 20'
-
-	upgrade_count=$(printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^Inst/ { n++ } END { print n + 0 }')
-	remove_count=$(printf '%s\n' "$FULL_UPGRADE_SIM" | awk '/^Remv/ { n++ } END { print n + 0 }')
-
-	echo
-	cecho "[DRY-RUN] Distribution upgrade summary:" boldcyan
-	cecho "[DRY-RUN]   Packages to upgrade: $upgrade_count" cyan
-	cecho "[DRY-RUN]   Packages to remove: $remove_count" cyan
-	cecho "[DRY-RUN] Would perform full upgrade using 'apt full-upgrade'" cyan
-	echo
 }
 
 ## MAIN SECTIONS ##
@@ -1377,6 +1741,14 @@ System_Update ()
 	fi
 	CURRENT_STEP="checking for updated packages"
 	"$APTITUDEBIN" update || Warn_Handler
+	Release_Guard
+	if [ "$RELEASE_GUARD_TRIPPED" = "true" ]; then
+		if [ "$DRY_RUN" = "true" ]; then
+			Dry_Run_Stop
+			return 0
+		fi
+		Error_Handler
+	fi
 
 	CURRENT_STEP="updating the system"
 	if [ "$DRY_RUN" = "true" ]; then
@@ -1669,10 +2041,10 @@ fi
 
 if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
-		Print_Header "Simulating dist upgrade..."
+		Print_Header "Simulating release upgrade..."
 		Dist_Upgrade_DryRun
 	else
-		Print_Header "Distribution upgrade mode..."
+		Print_Header "Release upgrade..."
 		Dist_Upgrade
 	fi
 elif [ "$ENABLE_SYSTEM_UPDATE" = "true" ]; then
@@ -1721,6 +2093,12 @@ Firmware_Section
 if [ "$DRY_RUN" = "true" ]; then
 	Print_Header "Dry-run complete..."
 	cecho "[DRY-RUN] Would sync buffers to disk" cyan
+	if [ "${#DRY_RUN_STOPS[@]}" -gt 0 ]; then
+		cecho "[DRY-RUN] A real run would have stopped:" boldyellow
+		for DRY_RUN_STOP in "${DRY_RUN_STOPS[@]}"; do
+			cecho "[DRY-RUN]   - $DRY_RUN_STOP" boldyellow
+		done
+	fi
 else
 	Print_Header "Syncing buffers out to disk..."
 	CURRENT_STEP="syncing writes out to disk"
@@ -1739,8 +2117,14 @@ else
 	cecho "[INFO] Running hook scripts disabled." cyan
 fi
 
+Release_Upgrade_Summary
+
 if [ "$ENABLE_LOGGING" = "true" ]; then
 	echo "==== apt-up run completed at $(date) ====" >> "$LOG_FILE"
 fi
 
 Print_Header "Finished."
+
+if [ "$DRY_RUN" = "true" ] && [ "${#DRY_RUN_STOPS[@]}" -gt 0 ]; then
+	exit 2
+fi
