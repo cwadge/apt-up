@@ -426,11 +426,28 @@ A summary is printed at the very end of the run, so it doesn't scroll away:
 [INFO] 2 packages are no longer needed: apt-get autoremove
 ```
 
-If the upgrade fails partway, the summary says so instead and tells you not to reboot until `apt-get -f install && apt-get full-upgrade` has finished it.
+If the upgrade fails partway, the summary says so instead and tells you not to reboot until it's finished.
+
+### Interrupted upgrades
+
+apt-up records the upgrade (`/var/lib/apt-up/release-upgrade.pending`) before changing anything and deletes the record only when the full upgrade succeeds. Run `--dist-upgrade` again after an interruption, whether a package failed, the connection dropped, or you hit Ctrl-C, and it picks up where it left off. That works even after `base-files` has already moved `/etc/os-release` to the new release, which would otherwise look like there's nothing left to upgrade:
+
+```
+[INFO] Release:  resuming trixie → forky (now reports: Debian GNU/Linux 14 (forky))
+[WARNING] dpkg left packages unconfigured; resuming runs dpkg --configure -a first.
+
+==> Resume the upgrade trixie → forky? [y/N]
+```
+
+Resuming runs `dpkg --configure -a` and `apt-get -f install`, then the upgrade steps again. Unfinished packages and broken dependencies are expected at this point, so they don't stop it. The summary covers config files from the whole upgrade, the first attempt included.
+
+While an upgrade is unfinished, normal runs refuse to start. If your sources no longer point at the upgrade's target, `--dist-upgrade` asks you to point them back. If you've abandoned the upgrade and restored the old release yourself, delete the record.
+
+An upgrade started outside apt-up (plain `apt full-upgrade`) leaves no record. If `/etc/os-release` already reports the new release and dpkg or apt report problems, apt-up gives you the commands to finish the upgrade by hand instead of saying there's nothing to do.
 
 ### Normal runs and new releases
 
-A normal run won't change releases. If apt starts targeting a newer release than the installed one, the run stops with an error rather than letting `aptitude full-upgrade` do an unplanned release upgrade. That happens if you edited your sources but ran plain `apt-up`, or if your sources use a suite alias like `stable` and the alias moved to a new release. Run `--dist-upgrade` when you're ready, or name your current release instead of the alias.
+A normal run won't change releases, and won't run on top of an unfinished release upgrade. If apt starts targeting a newer release than the installed one, the run stops with an error rather than letting `aptitude full-upgrade` do an unplanned release upgrade. That happens if you edited your sources but ran plain `apt-up`, or if your sources use a suite alias like `stable` and the alias moved to a new release. Run `--dist-upgrade` when you're ready, or name your current release instead of the alias.
 
 ## Example Run
 Here's what it looks like in action: a new kernel arrives, the old one is cleaned up, firmware is refreshed to go with it, then a custom hook script runs:
@@ -565,7 +582,7 @@ apt-up --dry-run --dist-upgrade --no-interactive --no-hooks \
 | `/etc/apt-up.d/{pre,post,fail}.d/` | Hook scripts |
 | `/var/cache/linux-firmware/` | Shallow linux-firmware git clone |
 | `/lib/firmware/updates/` | Installed upstream firmware (managed by apt-up) |
-| `/var/lib/apt-up/` | State: installed firmware commit, kernels at last firmware sync |
+| `/var/lib/apt-up/` | State: installed firmware commit, kernels at last firmware sync, unfinished release upgrade |
 | `/var/log/apt-up.log` | Log file (when `ENABLE_LOGGING=true`) |
 | `/run/apt-up.lock` | Run lock |
 

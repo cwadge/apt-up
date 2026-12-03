@@ -67,6 +67,8 @@ FIRMWARE_DEST="/lib/firmware/updates"             # searched before FIRMWARE_ROO
 STATE_DIR="/var/lib/apt-up"
 FIRMWARE_STAMP="$STATE_DIR/firmware.installed"    # git hash of the tree in FIRMWARE_DEST
 KERNEL_BASELINE_FILE="$STATE_DIR/kernels.synced"  # kernel packages at last firmware sync
+RELEASE_UPGRADE_STATE="$STATE_DIR/release-upgrade.pending"  # "from to" while a release
+                                                  # upgrade is unfinished; mtime = start
 LOCK_FILE="/run/apt-up.lock"
 
 ## BINARIES ##
@@ -91,7 +93,9 @@ CURRENT_STEP="starting up"
 FW_STAGE=""               # in-progress firmware staging dir, removed on exit
 FW_CLONE_TMP=""           # in-progress git clone, removed on exit
 FIRMWARE_LEGACY=false     # set by Firmware_Section before anything is cloned
-UPGRADE_STARTED=""        # stamp file created when a release upgrade began
+UPGRADE_STARTED=""        # file whose mtime marks when the release upgrade began
+RESUMING=false            # --dist-upgrade is finishing an interrupted upgrade
+PREFLIGHT_FROM=""         # release being upgraded from (recorded one when resuming)
 UPGRADE_FROM=""           # codename before the release upgrade
 UPGRADE_TO=""             # codename the release upgrade targets
 UPGRADE_DONE=false        # full-upgrade finished
@@ -201,7 +205,10 @@ Cleanup_On_Exit ()
 	if [ -n "$FW_CLONE_TMP" ] && [ -d "$FW_CLONE_TMP" ]; then
 		rm -rf "$FW_CLONE_TMP"
 	fi
-	if [ -n "$UPGRADE_STARTED" ] && [ -f "$UPGRADE_STARTED" ]; then
+	# The pending-upgrade record must survive a failed run; only the copy made
+	# at completion is temporary.
+	if [ -n "$UPGRADE_STARTED" ] && [ "$UPGRADE_STARTED" != "$RELEASE_UPGRADE_STATE" ] \
+		&& [ -f "$UPGRADE_STARTED" ]; then
 		rm -f "$UPGRADE_STARTED"
 	fi
 }
@@ -1364,6 +1371,16 @@ Release_Upgrade_Command ()
 	esac
 }
 
+# Sets PENDING_FROM and PENDING_TO from an unfinished release upgrade, if any.
+Load_Upgrade_State ()
+{
+	PENDING_FROM=""
+	PENDING_TO=""
+	if [ -f "$RELEASE_UPGRADE_STATE" ]; then
+		read -r PENDING_FROM PENDING_TO < "$RELEASE_UPGRADE_STATE" || true
+	fi
+}
+
 # Normal runs must never turn into a release upgrade, whether the sources were
 # edited by hand or a suite alias like 'stable' moved on release day. Sets
 # RELEASE_GUARD_TRIPPED. Needs fresh package lists.
@@ -1372,6 +1389,15 @@ Release_Guard ()
 	CURRENT_STEP="checking which release apt targets"
 	RELEASE_GUARD_TRIPPED=false
 	STOP_REASON=""
+	Load_Upgrade_State
+	if [ -n "$PENDING_TO" ]; then
+		STOP_REASON="the upgrade from $PENDING_FROM to $PENDING_TO didn't finish"
+		cecho "[ERROR] The upgrade from $PENDING_FROM to $PENDING_TO didn't finish; a normal run won't touch a half-upgraded system." red
+		cecho "        Finish it with: apt-up --dist-upgrade" red
+		cecho "        (If you abandoned it and restored $PENDING_FROM yourself, delete $RELEASE_UPGRADE_STATE.)" red
+		RELEASE_GUARD_TRIPPED=true
+		return 0
+	fi
 	if ! Detect_Installed_Release || [ "$RELEASE_STABLE" != "true" ]; then
 		return 0
 	fi
@@ -1461,7 +1487,7 @@ Check_Session ()
 # download and the install have to fit there together.
 Release_Space_Check ()
 {
-	local prefix="$1" out errors dl inst dl_b inst_b
+	local prefix="$1" out errors dl inst dl_b inst_b line
 	local -a lines=()
 	local cache="/var/cache/apt/archives" cache_free usr_free cache_mnt usr_mnt
 	CURRENT_STEP="estimating disk space for the release upgrade"
@@ -1469,6 +1495,14 @@ Release_Space_Check ()
 	errors=$(printf '%s\n' "$out" | awk '/^E: / && !/Trivial Only specified/')
 	if [ -n "$errors" ]; then
 		mapfile -t lines <<< "$errors"
+		if [ "$RESUMING" = "true" ]; then
+			# Expected on a half-finished upgrade; the repair steps run first.
+			cecho "[WARNING] apt reports problems left by the interrupted upgrade:" boldyellow
+			for line in "${lines[@]}"; do
+				cecho "          $line" boldyellow
+			done
+			return 0
+		fi
 		Preflight_Stop "apt can't work out the upgrade:" "${lines[@]}"
 		return 0
 	fi
@@ -1535,30 +1569,59 @@ Release_Preflight ()
 		return 0
 	fi
 
+	# An unfinished upgrade recorded by apt-up takes precedence over
+	# /etc/os-release, which base-files may already have moved to the new release.
+	Load_Upgrade_State
 	Classify_Release
-	case "$RELEASE_STATE" in
-		unknown)
-			Preflight_Stop "apt's package lists have no $RELEASE_ORIGIN archives. Check your apt sources."
-			return 0
-			;;
-		mixed)
-			Preflight_Stop "Your $RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
-				"Point every $RELEASE_ORIGIN entry, security and updates included, at the new codename."
-			return 0
-			;;
-		same)
-			Preflight_Stop "apt sources still target $RELEASE_CODENAME, the installed release; there's nothing to upgrade to." \
-				"Point the $RELEASE_ORIGIN entries at the new codename, then run --dist-upgrade again."
-			return 0
-			;;
-	esac
-	cecho "$prefix Release:  $RELEASE_NAME → $RELEASE_TARGET" cyan
-
+	RESUMING=false
+	PREFLIGHT_FROM="$RELEASE_CODENAME"
 	audit=$("$DPKGBIN" --audit 2>&1) || true
+	if [ -n "$PENDING_TO" ]; then
+		if [ "$RELEASE_STATE" = "mixed" ] || [ "$RELEASE_STATE" = "unknown" ] || [ "$RELEASE_TARGET" != "$PENDING_TO" ]; then
+			Preflight_Stop "The upgrade from $PENDING_FROM to $PENDING_TO didn't finish, but apt now targets ${RELEASE_TARGET:-no $RELEASE_ORIGIN release}." \
+				"Point the $RELEASE_ORIGIN entries back at $PENDING_TO, then run --dist-upgrade again to finish it." \
+				"(If you abandoned it and restored $PENDING_FROM yourself, delete $RELEASE_UPGRADE_STATE.)"
+			return 0
+		fi
+		RESUMING=true
+		PREFLIGHT_FROM="$PENDING_FROM"
+		cecho "$prefix Release:  resuming $PENDING_FROM → $PENDING_TO (now reports: $RELEASE_NAME)" cyan
+	else
+		case "$RELEASE_STATE" in
+			unknown)
+				Preflight_Stop "apt's package lists have no $RELEASE_ORIGIN archives. Check your apt sources."
+				return 0
+				;;
+			mixed)
+				Preflight_Stop "Your $RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
+					"Point every $RELEASE_ORIGIN entry, security and updates included, at the new codename."
+				return 0
+				;;
+			same)
+				if [ -n "$audit" ] || ! "$APTGETBIN" check >/dev/null 2>&1; then
+					# Most likely an upgrade started outside apt-up, interrupted after
+					# base-files moved /etc/os-release on.
+					Preflight_Stop "apt targets $RELEASE_CODENAME, which /etc/os-release reports as installed, but packages are unconfigured or broken." \
+						"To finish an interrupted upgrade started outside apt-up:" \
+						"  dpkg --configure -a && apt-get -f install && apt-get full-upgrade"
+				else
+					Preflight_Stop "apt sources still target $RELEASE_CODENAME, the installed release; there's nothing to upgrade to." \
+						"Point the $RELEASE_ORIGIN entries at the new codename, then run --dist-upgrade again."
+				fi
+				return 0
+				;;
+		esac
+		cecho "$prefix Release:  $RELEASE_NAME → $RELEASE_TARGET" cyan
+	fi
+
 	if [ -n "$audit" ]; then
-		mapfile -t lines < <(printf '%s\n' "$audit" | sed '/^$/d' | head -n 15)
-		Preflight_Stop "dpkg reports unfinished or broken packages; fix them first (often: dpkg --configure -a)." "${lines[@]}"
-		return 0
+		if [ "$RESUMING" = "true" ]; then
+			cecho "[WARNING] dpkg left packages unconfigured; resuming runs dpkg --configure -a first." boldyellow
+		else
+			mapfile -t lines < <(printf '%s\n' "$audit" | sed '/^$/d' | head -n 15)
+			Preflight_Stop "dpkg reports unfinished or broken packages; fix them first (often: dpkg --configure -a)." "${lines[@]}"
+			return 0
+		fi
 	fi
 
 	Release_Space_Check "$prefix"
@@ -1566,9 +1629,9 @@ Release_Preflight ()
 		return 0
 	fi
 
-	mapfile -t others < <(Release_Others "$RELEASE_CODENAME")
+	mapfile -t others < <(Release_Others "$PREFLIGHT_FROM")
 	if [ "${#others[@]}" -gt 0 ]; then
-		cecho "[WARNING] Other archives still on $RELEASE_CODENAME: $(Join ', ' "${others[@]}")" boldyellow
+		cecho "[WARNING] Other archives still on $PREFLIGHT_FROM: $(Join ', ' "${others[@]}")" boldyellow
 		cecho "          Point them at $RELEASE_TARGET or disable them before upgrading." boldyellow
 	fi
 	if [ -x "$APTMARKBIN" ]; then
@@ -1602,7 +1665,11 @@ Dist_Upgrade ()
 		Error_Handler
 	fi
 	echo
-	Ask "==> Upgrade $RELEASE_CODENAME → $RELEASE_TARGET? [y/N] "
+	if [ "$RESUMING" = "true" ]; then
+		Ask "==> Resume the upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N] "
+	else
+		Ask "==> Upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N] "
+	fi
 	case "$REPLY" in
 		[yY]|[yY][eE][sS]) ;;
 		*)
@@ -1611,10 +1678,29 @@ Dist_Upgrade ()
 			;;
 	esac
 
-	UPGRADE_FROM="$RELEASE_CODENAME"
+	UPGRADE_FROM="$PREFLIGHT_FROM"
 	UPGRADE_TO="$RELEASE_TARGET"
-	# Reference file for the conffile scan in the summary; removed on exit.
-	UPGRADE_STARTED=$(mktemp /run/apt-up-upgrade.XXXXXX)
+	# Recorded before anything changes, so an interrupted upgrade can be
+	# resumed even after base-files has moved /etc/os-release on. A resumed
+	# upgrade keeps the original record, whose mtime still marks the start.
+	if [ "$RESUMING" != "true" ]; then
+		mkdir -p "$STATE_DIR"
+		printf '%s %s\n' "$UPGRADE_FROM" "$UPGRADE_TO" > "$RELEASE_UPGRADE_STATE"
+	fi
+	UPGRADE_STARTED="$RELEASE_UPGRADE_STATE"
+
+	if [ "$RESUMING" = "true" ]; then
+		CURRENT_STEP="repairing the interrupted upgrade"
+		cecho "[INFO] Finishing package configuration left by the interrupted upgrade..." cyan
+		"$DPKGBIN" --configure -a || {
+			cecho "[ERROR] dpkg --configure -a failed." red
+			Error_Handler
+		}
+		"$APTGETBIN" -f install || {
+			cecho "[ERROR] apt-get -f install failed." red
+			Error_Handler
+		}
+	fi
 
 	# The release notes' order: upgrade what can move without new packages or
 	# removals first, then the full upgrade. apt-get's upgrade never adds or
@@ -1632,6 +1718,10 @@ Dist_Upgrade ()
 		cecho "[ERROR] Full upgrade failed; the system is partly upgraded." red
 		Error_Handler
 	}
+	# Finished: drop the pending record, keeping its timestamp for the summary.
+	UPGRADE_STARTED=$(mktemp /run/apt-up-upgrade.XXXXXX)
+	touch -r "$RELEASE_UPGRADE_STATE" "$UPGRADE_STARTED"
+	rm -f "$RELEASE_UPGRADE_STATE"
 	UPGRADE_DONE=true
 }
 
@@ -1648,8 +1738,8 @@ Release_Upgrade_Summary ()
 
 	Detect_Installed_Release || true
 	if [ "$UPGRADE_DONE" != "true" ]; then
-		cecho "[ERROR] The upgrade to $UPGRADE_TO didn't finish. Don't reboot until it does:" red
-		cecho "        apt-get -f install && apt-get full-upgrade" red
+		cecho "[ERROR] The upgrade to $UPGRADE_TO didn't finish. Don't reboot until it does." red
+		cecho "        Fix what stopped it, then run 'apt-up --dist-upgrade' again to resume." red
 	elif [ "$RELEASE_CODENAME" != "$UPGRADE_FROM" ]; then
 		cecho "[INFO] Upgraded $UPGRADE_FROM → $RELEASE_CODENAME: $RELEASE_NAME" boldgreen
 		cecho "[IMPORTANT] Reboot soon: kernel $(uname -r) was loaded before the upgrade." boldmagenta
@@ -1715,7 +1805,12 @@ Dist_Upgrade_DryRun ()
 		Dry_Run_Stop
 		return 0
 	fi
-	cecho "[DRY-RUN] Would ask: Upgrade $RELEASE_CODENAME → $RELEASE_TARGET? [y/N]" cyan
+	if [ "$RESUMING" = "true" ]; then
+		cecho "[DRY-RUN] Would ask: Resume the upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N]" cyan
+		cecho "[DRY-RUN] Would run dpkg --configure -a and apt-get -f install first" cyan
+	else
+		cecho "[DRY-RUN] Would ask: Upgrade $PREFLIGHT_FROM → $RELEASE_TARGET? [y/N]" cyan
+	fi
 
 	CURRENT_STEP="simulating the release upgrade (dry-run)"
 	FULL_UPGRADE_SIM=$("$APTGETBIN" -s full-upgrade 2>/dev/null) || Bypass_Handler
