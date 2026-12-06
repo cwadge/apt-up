@@ -14,7 +14,7 @@ Built with flexibility and extensibility in mind, it supports colored output, in
 
 - **Dry-Run Mode:** Preview all changes without modifying the system.
 
-- **Flatpak Support:** Updates Flatpak apps if installed, then removes runtimes no app uses anymore. It's careful about per-user installs, whose runtime use Flatpak can't see from root.
+- **Flatpak Support:** Updates Flatpak apps if installed, then removes runtimes no app uses anymore. It's careful about per-user installs, whose runtime use Flatpak can't see from root. Optionally, it also clears app data left behind by uninstalled apps.
 
 - **Kernel Cleanup:** Removes outdated kernels and their headers, always keeping the running kernel plus a fallback.
 
@@ -94,6 +94,8 @@ sudo apt-up --no-interactive
 --no-update-system   Skip system package updates
 --no-flatpak         Skip Flatpak updates (and Flatpak cleanup)
 --no-flatpak-cleanup Skip removing unused Flatpak runtimes
+--no-flatpak-data-cleanup
+                     Skip removing app data left by uninstalled Flatpak apps
 --no-kernel-cleanup  Skip removal of old kernels
 --no-cache-clean     Skip cleaning package caches
 --no-hooks           Skip running hook scripts
@@ -107,6 +109,9 @@ sudo apt-up --no-interactive
                      release before running it.
 --update-flatpak     Perform Flatpak updates
 --flatpak-cleanup    Remove unused Flatpak runtimes after updating
+--flatpak-data-cleanup
+                     Remove app data (~/.var/app) left by uninstalled Flatpak
+                     apps; asks first, and only lists in unattended runs
 --kernel-cleanup     Remove old kernels and headers
 --cache-clean        Clean the apt package cache
 --run-hooks          Run scripts in hook directories
@@ -172,6 +177,27 @@ There's one catch: apps installed per-user (`flatpak install --user`) can use ru
 - unattended runs list them and leave them in place, with the command to remove them yourself once you've checked.
 
 Set `FLATPAK_CLEANUP_WITH_USER_APPS=true` to remove them anyway, or `ENABLE_FLATPAK_CLEANUP=false` (or `--no-flatpak-cleanup`) to turn the cleanup off. Per-user installations themselves are never touched, and app data in `~/.var/app` is never deleted. On the common setup, where Flatpaks are installed system-wide, the cleanup just runs.
+
+### Leftover app data (optional)
+
+Uninstalling a Flatpak app normally leaves its data behind in `~/.var/app/<app-id>`: settings, saves, caches, and for something like Steam, whole game libraries. With `ENABLE_FLATPAK_DATA_CLEANUP=true` (or `--flatpak-data-cleanup`), apt-up finds that data for every user, meaning directories whose app is neither installed system-wide nor in that user's own installation, and lists it with sizes:
+
+```
+[INFO] App data left by uninstalled Flatpak apps:
+[INFO]   gen             2.1G  com.example.OldGame
+[INFO]   chris            48M  org.example.Editor
+[INFO]   Total: 2.2G
+[INFO] Each app's config/ is archived under /var/backups/apt-up first; data/ and cache/ are deleted.
+==> Remove it? [y/N]
+```
+
+It's off by default because it deletes user data, game saves included:
+
+- Interactive runs ask first (default no). Unattended runs only list.
+- Before deleting, each app's `config/` is archived as `/var/backups/apt-up/home/<user>/.var/app/<app-id>/config.<timestamp>.tar.gz`. `data/` and `cache/` are deleted outright, since that's where the space goes.
+- `FLATPAK_DATA_KEEP` lists app IDs whose data should always be kept, e.g. apps you intend to reinstall.
+- Everything that touches a user's files (measuring, archiving, deleting) runs as that user, and symlinked `~/.var` directories are skipped. A user can't trick root into reading or deleting anything they couldn't themselves.
+- If the list of installed apps can't be read, nothing is touched.
 
 ## Firmware
 
@@ -627,7 +653,7 @@ apt-up --dry-run --dist-upgrade --no-interactive --no-hooks \
 | `/var/cache/linux-firmware/` | Shallow linux-firmware git clone |
 | `/lib/firmware/updates/` | Installed upstream firmware (managed by apt-up) |
 | `/var/lib/apt-up/` | State: installed firmware commit, kernels at last firmware sync, unfinished release upgrade |
-| `/var/backups/apt-up/` | Archived configs (anything apt-up replaces or purges, under its original path plus a timestamp) and firmware left by the old layout (root-only) |
+| `/var/backups/apt-up/` | Archived configs (anything apt-up replaces or purges, under its original path plus a timestamp, including the `config/` of removed Flatpak app data) and firmware left by the old layout (root-only) |
 | `/var/log/apt-up.log` | Log file (when `ENABLE_LOGGING=true`) |
 | `/run/apt-up.lock` | Run lock |
 

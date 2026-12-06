@@ -35,6 +35,8 @@ ENABLE_DIST_UPGRADE=false         # set only by --dist-upgrade; ignored in the c
 ENABLE_FLATPAK_UPDATE=true
 ENABLE_FLATPAK_CLEANUP=true        # remove unused runtimes after the Flatpak update
 FLATPAK_CLEANUP_WITH_USER_APPS=false
+ENABLE_FLATPAK_DATA_CLEANUP=false  # remove ~/.var/app data of uninstalled apps
+FLATPAK_DATA_KEEP=""               # app IDs whose leftover data is always kept
 ENABLE_KERNEL_CLEANUP=true
 ENABLE_CACHE_CLEAN=true
 ENABLE_HOOKS=true
@@ -82,6 +84,7 @@ APTMARKBIN=""
 APTITUDEBIN=""
 FLATPAKBIN=""
 GITBIN=""
+RUNUSERBIN=""
 UPDATEINITRAMFSBIN=""
 DRACUTBIN=""
 
@@ -276,6 +279,8 @@ Options:
   --no-update-system   Skip system package updates
   --no-flatpak         Skip Flatpak updates (and Flatpak cleanup)
   --no-flatpak-cleanup Skip removing unused Flatpak runtimes
+  --no-flatpak-data-cleanup
+                       Skip removing app data left by uninstalled Flatpak apps
   --no-kernel-cleanup  Skip removal of old kernels
   --no-cache-clean     Skip cleaning package caches
   --no-hooks           Skip running hook scripts
@@ -289,6 +294,9 @@ Options:
                        release before running it.
   --update-flatpak     Perform Flatpak updates
   --flatpak-cleanup    Remove unused Flatpak runtimes after updating
+  --flatpak-data-cleanup
+                       Remove app data (~/.var/app) left by uninstalled Flatpak
+                       apps; asks first, and only lists in unattended runs
   --kernel-cleanup     Remove old kernels and headers
   --cache-clean        Clean the apt package cache
   --run-hooks          Run scripts in hook directories
@@ -334,6 +342,7 @@ Parse_Arguments() {
 			"--no-dist-upgrade") CLI_SET[ENABLE_DIST_UPGRADE]=false ;;
 			"--no-flatpak") CLI_SET[ENABLE_FLATPAK_UPDATE]=false ;;
 			"--no-flatpak-cleanup") CLI_SET[ENABLE_FLATPAK_CLEANUP]=false ;;
+			"--no-flatpak-data-cleanup") CLI_SET[ENABLE_FLATPAK_DATA_CLEANUP]=false ;;
 			"--no-kernel-cleanup") CLI_SET[ENABLE_KERNEL_CLEANUP]=false ;;
 			"--no-cache-clean") CLI_SET[ENABLE_CACHE_CLEAN]=false ;;
 			"--no-hooks") CLI_SET[ENABLE_HOOKS]=false ;;
@@ -344,6 +353,7 @@ Parse_Arguments() {
 			"--dist-upgrade") CLI_SET[ENABLE_DIST_UPGRADE]=true ;;
 			"--update-flatpak") CLI_SET[ENABLE_FLATPAK_UPDATE]=true ;;
 			"--flatpak-cleanup") CLI_SET[ENABLE_FLATPAK_CLEANUP]=true ;;
+			"--flatpak-data-cleanup") CLI_SET[ENABLE_FLATPAK_DATA_CLEANUP]=true ;;
 			"--kernel-cleanup") CLI_SET[ENABLE_KERNEL_CLEANUP]=true ;;
 			"--cache-clean") CLI_SET[ENABLE_CACHE_CLEAN]=true ;;
 			"--run-hooks") CLI_SET[ENABLE_HOOKS]=true ;;
@@ -477,6 +487,15 @@ ENABLE_FLATPAK_CLEANUP=true
 # Flatpak apps, unattended runs only list unused runtimes instead of removing
 # them, and interactive runs ask first. Set to true to remove them anyway.
 FLATPAK_CLEANUP_WITH_USER_APPS=false
+# Remove app data that Flatpak apps left behind when they were uninstalled
+# (~/.var/app/<app-id>, for every user). Off by default, since it deletes user
+# data, game saves included. Interactive runs list it with sizes and ask first;
+# unattended runs only list it. Each app's config/ is archived under
+# /var/backups/apt-up before the rest is deleted.
+ENABLE_FLATPAK_DATA_CLEANUP=false
+# App IDs whose leftover data is always kept, e.g. apps you mean to reinstall:
+# FLATPAK_DATA_KEEP="com.valvesoftware.Steam org.mozilla.firefox"
+FLATPAK_DATA_KEEP=""
 ENABLE_KERNEL_CLEANUP=true
 ENABLE_CACHE_CLEAN=true
 ENABLE_HOOKS=true
@@ -700,6 +719,7 @@ Detect_Bin_Paths ()
 	if [ -z "$APTCACHEBIN" ];        then APTCACHEBIN="$(command -v apt-cache 2>/dev/null || true)"; fi
 	if [ -z "$APTMARKBIN" ];         then APTMARKBIN="$(command -v apt-mark 2>/dev/null || true)"; fi
 	if [ -z "$FLATPAKBIN" ];         then FLATPAKBIN="$(command -v flatpak 2>/dev/null || true)"; fi
+	if [ -z "$RUNUSERBIN" ];         then RUNUSERBIN="$(command -v runuser 2>/dev/null || true)"; fi
 	if [ -z "$GITBIN" ];             then GITBIN="$(command -v git 2>/dev/null || true)"; fi
 	if [ -z "$UPDATEINITRAMFSBIN" ]; then UPDATEINITRAMFSBIN="$(command -v update-initramfs 2>/dev/null || true)"; fi
 	if [ -z "$DRACUTBIN" ];          then DRACUTBIN="$(command -v dracut 2>/dev/null || true)"; fi
@@ -2563,6 +2583,119 @@ Flatpak_Cleanup ()
 	"$FLATPAKBIN" uninstall --unused --system -y --noninteractive || Warn_Handler
 }
 
+# App data (~/.var/app/<id>) left by Flatpak apps that are no longer installed,
+# for every user, one "user<TAB>id<TAB>dir<TAB>bytes" per line. $1 lists the app
+# IDs installed system-wide. An app also counts as installed if the user's own
+# installation has it, or if FLATPAK_DATA_KEEP names it. Symlinked ~/.var or
+# ~/.var/app directories are skipped, and sizes are measured as the user.
+Flatpak_Orphaned_Data ()
+{
+	local installed="$1" user home dir id bytes
+	local -a keep=()
+	local -A seen=()
+	read -r -a keep <<< "$FLATPAK_DATA_KEEP"
+	while IFS=: read -r user _ _ _ _ home _; do
+		if [ -z "$home" ] || [ "$home" = "/" ] || [ -n "${seen[$home]:-}" ]; then
+			continue
+		fi
+		seen[$home]=1
+		if [ -L "$home/.var" ] || [ -L "$home/.var/app" ] || [ ! -d "$home/.var/app" ]; then
+			continue
+		fi
+		while IFS= read -r -d '' dir; do
+			id="${dir##*/}"
+			if grep -qxF -- "$id" "$installed" || [ -d "$home/.local/share/flatpak/app/$id" ] \
+				|| { [ "${#keep[@]}" -gt 0 ] && In_List "$id" "${keep[@]}"; }; then
+				continue
+			fi
+			bytes=$("$RUNUSERBIN" -u "$user" -- du -sxb -- "$dir" 2>/dev/null | cut -f1) || bytes=""
+			printf '%s\t%s\t%s\t%s\n' "$user" "$id" "$dir" "${bytes:-0}"
+		done < <(find "$home/.var/app" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+	done < <(getent passwd 2>/dev/null || true)
+}
+
+# Removes what Flatpak_Orphaned_Data finds, after asking. Everything that
+# touches a user's files runs as that user, so a directory swapped for a
+# symlink can't make root delete or read anything the user couldn't. Each app's
+# config/ is archived first; data/ and cache/ are deleted.
+Flatpak_Data_Cleanup ()
+{
+	CURRENT_STEP="checking for app data left by uninstalled Flatpak apps"
+	local prefix="[INFO]" installed line user id dir bytes total=0 freed=0 archive stamp
+	local -a found=()
+	if [ "$DRY_RUN" = "true" ]; then
+		prefix="[DRY-RUN]"
+	fi
+	if [ ! -x "$RUNUSERBIN" ]; then
+		cecho "[WARNING] runuser not found; skipping Flatpak app data cleanup." boldyellow
+		return 0
+	fi
+	installed=$(mktemp)
+	# Without a trustworthy list of installed apps, every data directory would
+	# look orphaned: do nothing.
+	if ! "$FLATPAKBIN" list --app --columns=application > "$installed" 2>/dev/null; then
+		rm -f "$installed"
+		cecho "[WARNING] Couldn't list installed Flatpak apps; skipping app data cleanup." boldyellow
+		return 0
+	fi
+	mapfile -t found < <(Flatpak_Orphaned_Data "$installed")
+	rm -f "$installed"
+	if [ "${#found[@]}" -eq 0 ]; then
+		cecho "$prefix No app data left by uninstalled Flatpak apps." cyan
+		return 0
+	fi
+
+	cecho "$prefix App data left by uninstalled Flatpak apps:" cyan
+	for line in "${found[@]}"; do
+		IFS=$'\t' read -r user id dir bytes <<< "$line"
+		total=$((total + bytes))
+		cecho "$prefix   $(printf '%-12s %7s  %s' "$user" "$(numfmt --to=iec "$bytes")" "$id")" cyan
+	done
+	cecho "$prefix   Total: $(numfmt --to=iec "$total")" cyan
+
+	if [ "$DRY_RUN" = "true" ]; then
+		if [ "$INTERACTIVE" = "true" ]; then
+			cecho "[DRY-RUN] Would ask before removing it (each app's config/ archived first)" cyan
+		else
+			cecho "[DRY-RUN] An unattended run would leave it in place" cyan
+		fi
+		return 0
+	fi
+	if [ "$INTERACTIVE" != "true" ]; then
+		cecho "[INFO] Left in place in unattended runs; run apt-up interactively to remove it." cyan
+		return 0
+	fi
+	cecho "[INFO] Each app's config/ is archived under $BACKUP_DIR first; data/ and cache/ are deleted." cyan
+	Ask "==> Remove it? [y/N] "
+	case "$REPLY" in
+		[yY]|[yY][eE][sS]) ;;
+		*) cecho "[INFO] Flatpak app data left in place." cyan; return 0 ;;
+	esac
+
+	CURRENT_STEP="removing app data left by uninstalled Flatpak apps"
+	stamp=$(date '+%Y%m%d-%H%M%S')
+	for line in "${found[@]}"; do
+		IFS=$'\t' read -r user id dir bytes <<< "$line"
+		if [ -d "$dir/config" ] && [ ! -L "$dir/config" ]; then
+			archive="${BACKUP_DIR}${dir}/config.$stamp.tar.gz"
+			mkdir -p "${archive%/*}"
+			chmod 700 "$BACKUP_DIR"
+			# The user's tar writes the stream; root only stores it.
+			if ! "$RUNUSERBIN" -u "$user" -- tar -C "$dir" -czf - config > "$archive" 2>/dev/null; then
+				rm -f "$archive"
+				cecho "[WARNING] Couldn't archive $dir/config; left $id in place." boldyellow
+				continue
+			fi
+		fi
+		if "$RUNUSERBIN" -u "$user" -- rm -rf -- "$dir"; then
+			freed=$((freed + bytes))
+		else
+			cecho "[WARNING] Couldn't fully remove $dir." boldyellow
+		fi
+	done
+	cecho "[INFO] Freed $(numfmt --to=iec "$freed")." cyan
+}
+
 Cache_Clean ()
 {
 	local apt_cache_size
@@ -2738,6 +2871,10 @@ if [ "$ENABLE_FLATPAK_UPDATE" = "true" ]; then
 			Print_Header "Removing unused Flatpak runtimes..."
 		fi
 		Flatpak_Cleanup
+	fi
+	if [ "$ENABLE_FLATPAK_DATA_CLEANUP" = "true" ]; then
+		Print_Header "Orphaned Flatpak app data..."
+		Flatpak_Data_Cleanup
 	fi
 else
 	Print_Header "Skipping flatpak updates..."
