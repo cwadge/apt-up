@@ -2440,7 +2440,7 @@ Dist_Upgrade_DryRun ()
 ## MAIN SECTIONS ##
 System_Update ()
 {
-	local summary upgrade_count install_count remove_count shown_lines
+	local summary upgrade_count install_count remove_count shown_lines preview
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Simulating system update..."
 		cecho "[DRY-RUN] Downloading latest package lists..." cyan
@@ -2475,8 +2475,19 @@ System_Update ()
 		if [ "$((upgrade_count + install_count + remove_count))" -gt 0 ]; then
 			cecho "[DRY-RUN] Packages that would be upgraded/installed:" cyan
 			# Strip download/disk size lines and the interactive confirmation prompt
-			printf '%s\n' "$UPGRADE_OUTPUT" | awk '!/^(Need to get|After this|Do you want)/ && n++ < 20'
-			shown_lines=$(printf '%s\n' "$UPGRADE_OUTPUT" | awk '!/^(Need to get|After this|Do you want)/ { n++ } END { print n + 0 }')
+			# Show the plan aptitude would carry out: when its resolver steps in, the
+			# first plan printed is one it rejected, so start at the last
+			# resolution. Progress chatter and size lines are dropped.
+			preview=$(printf '%s\n' "$UPGRADE_OUTPUT" | awk '
+				{ line[NR] = $0 }
+				/^The following actions will resolve these dependencies/ { start = NR }
+				END {
+					for (i = (start ? start : 1); i <= NR; i++)
+						if (line[i] !~ /^(Need to get|After this|Do you want|Accept this solution|Reading |Building |Initializing |Writing |[[:space:]]*$)/)
+							print line[i]
+				}')
+			printf '%s\n' "$preview" | head -n 20
+			shown_lines=$(printf '%s\n' "$preview" | awk 'END { print NR }')
 			if [ "$shown_lines" -gt 20 ]; then
 				cecho "[DRY-RUN] ... ($((shown_lines - 20)) more lines)" cyan
 			fi
