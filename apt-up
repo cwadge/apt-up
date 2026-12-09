@@ -301,7 +301,8 @@ Options:
   --cache-clean        Clean the apt package cache
   --run-hooks          Run scripts in hook directories
   --dry-run            Show what would be done without making changes
-  --dry-run-hooks      Run hook scripts in dry-run mode (default; IS_DRY_RUN=true is exported)
+  --dry-run-hooks      Run hook scripts in dry-run mode, with IS_DRY_RUN=true
+                       (default)
   --no-dry-run-hooks   List hooks in dry-run mode but do not execute them
   --help               Display this help message
 
@@ -314,10 +315,11 @@ Exit status:
 Maintenance actions (run instead of an update):
   --install            Create the config file, hook directories and sample hook
                        where missing. Never overwrites anything that exists.
-  --reset-config       Restore $CONFIG_FILE to defaults. The current file is
-                       archived under $BACKUP_DIR first; hooks are not touched.
-  --purge-firmware     Remove the git firmware tree from $FIRMWARE_DEST and
-                       fall back to distro-packaged firmware.
+  --reset-config       Restore $CONFIG_FILE to defaults. The current file
+                       is archived under $BACKUP_DIR first; hooks are
+                       not touched.
+  --purge-firmware     Remove the git firmware tree from $FIRMWARE_DEST
+                       and fall back to distro-packaged firmware.
 
 For more information, see the configuration file at $CONFIG_FILE
 EOF
@@ -398,13 +400,15 @@ Load_Config() {
 		cecho "[INFO] Loading configuration from $CONFIG_FILE" cyan
 		# shellcheck disable=SC1090
 		source "$CONFIG_FILE" || {
-			cecho "[ERROR] $CONFIG_FILE could not be loaded. Fix it, or restore defaults with --reset-config." red
+			cecho "[ERROR] $CONFIG_FILE could not be loaded." red
+			cecho "        Fix it, or restore the defaults with --reset-config." red
 			Error_Handler
 		}
 		# Release upgrades are a one-off, chosen on the command line. Older
 		# configs could switch them on permanently; that's ignored now.
 		if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
-			cecho "[WARNING] ENABLE_DIST_UPGRADE in $CONFIG_FILE is ignored; use 'apt-up --dist-upgrade' instead." boldyellow
+			cecho "[WARNING] Ignoring ENABLE_DIST_UPGRADE in $CONFIG_FILE." boldyellow
+			cecho "          Use 'apt-up --dist-upgrade' instead." boldyellow
 		fi
 		ENABLE_DIST_UPGRADE=false
 	else
@@ -417,14 +421,16 @@ Validate_Config() {
 	case "$ENABLE_FIRMWARE_UPDATE" in
 		true|false|kernel) ;;
 		*)
-			cecho "[ERROR] ENABLE_FIRMWARE_UPDATE must be 'kernel', 'true' or 'false' (got '$ENABLE_FIRMWARE_UPDATE')." red
+			cecho "[ERROR] Invalid ENABLE_FIRMWARE_UPDATE: '$ENABLE_FIRMWARE_UPDATE'" red
+			cecho "        Use 'kernel', 'true' or 'false'." red
 			Error_Handler
 			;;
 	esac
 	# Dry runs only simulate, so they may run unattended.
 	if [ "$ENABLE_DIST_UPGRADE" = "true" ] && [ "$INTERACTIVE" != "true" ] && [ "$DRY_RUN" != "true" ]; then
-		cecho "[FATAL] --dist-upgrade only runs interactively; release upgrades shouldn't run unattended." red
-		cecho "        Run 'apt-up --dist-upgrade --interactive' from a terminal (inside tmux or screen over SSH)." red
+		cecho "[FATAL] --dist-upgrade only runs interactively." red
+		cecho "        Run 'apt-up --dist-upgrade --interactive' from a terminal" red
+		cecho "        (inside tmux or screen over SSH)." red
 		exit 1
 	fi
 }
@@ -566,7 +572,8 @@ Install_Skeleton() {
 	local dir sample="${HOOKS_DIR}/pre.d/00-example" create_sample=false
 
 	if [ -e "$CONFIG_FILE" ]; then
-		cecho "[INFO] $CONFIG_FILE already exists, leaving it untouched (--reset-config restores defaults)." cyan
+		cecho "[INFO] $CONFIG_FILE already exists; left untouched." cyan
+		cecho "[INFO] Use --reset-config to restore the defaults." cyan
 	elif [ "$DRY_RUN" = "true" ]; then
 		cecho "[DRY-RUN] Would create $CONFIG_FILE" cyan
 	else
@@ -682,7 +689,7 @@ Run_Hooks() {
 			continue
 		fi
 		if [ "$DRY_RUN" = "true" ] && ! grep -q "IS_DRY_RUN" "$hook" 2>/dev/null; then
-			cecho "[WARNING] Hook '$hook_name' does not check IS_DRY_RUN and may make unintended changes" boldyellow
+			cecho "[WARNING] Hook '$hook_name' ignores IS_DRY_RUN; it may make real changes." boldyellow
 		fi
 		cecho "[INFO] Running hook: $hook_name" cyan
 		hook_status=0
@@ -805,7 +812,7 @@ Sanity_Check ()
 	if [ "$ENABLE_FIRMWARE_UPDATE" != "false" ]; then
 		if [ ! -x "$GITBIN" ]; then
 			if [ "$DRY_RUN" = "true" ]; then
-				cecho "[DRY-RUN] git is not installed; a real run would install it for firmware updates." cyan
+				cecho "[DRY-RUN] git isn't installed; a real run would install it for firmware." cyan
 			else
 				local install_git=false
 				if [ "$INTERACTIVE" = "true" ]; then
@@ -814,7 +821,7 @@ Sanity_Check ()
 						[yY]|[yY][eE][sS]) install_git=true ;;
 					esac
 				else
-					cecho "[INFO] Non-interactive mode: Firmware updates are enabled, installing git automatically." cyan
+					cecho "[INFO] Installing git for firmware updates (non-interactive run)." cyan
 					install_git=true
 				fi
 				if [ "$install_git" = "true" ]; then
@@ -831,7 +838,8 @@ Sanity_Check ()
 			fi
 		fi
 		if [ ! -x "$UPDATEINITRAMFSBIN" ] && [ ! -x "$DRACUTBIN" ]; then
-			cecho "[WARNING] Neither update-initramfs nor dracut found; firmware will be installed but initramfs images won't be regenerated." boldyellow
+			cecho "[WARNING] Neither update-initramfs nor dracut found; firmware will be" boldyellow
+			cecho "          installed, but initramfs images won't be regenerated." boldyellow
 		fi
 	fi
 }
@@ -917,7 +925,8 @@ Firmware_Repo_Update ()
 	fi
 
 	if [ ! -d "$FIRMWARE_CACHE_DIR" ]; then
-		cecho "[INFO] Cloning linux-firmware repository from $FIRMWARE_GIT_URL..." cyan
+		cecho "[INFO] Cloning linux-firmware from:" cyan
+		cecho "[INFO]   $FIRMWARE_GIT_URL" cyan
 		# Clone beside the final path, then rename: an interrupted clone never
 		# leaves a half-populated checkout behind.
 		FW_CLONE_TMP="${FIRMWARE_CACHE_DIR}.clone.$$"
@@ -931,7 +940,8 @@ Firmware_Repo_Update ()
 		# Reconcile origin URL in case FIRMWARE_GIT_URL was changed in the config
 		current_origin=$("$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote get-url origin 2>/dev/null || true)
 		if [ "$current_origin" != "$FIRMWARE_GIT_URL" ]; then
-			cecho "[INFO] Firmware source URL changed, updating origin to $FIRMWARE_GIT_URL..." cyan
+			cecho "[INFO] Firmware source URL changed; updating origin to:" cyan
+			cecho "[INFO]   $FIRMWARE_GIT_URL" cyan
 			"$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote set-url origin "$FIRMWARE_GIT_URL" 2>/dev/null \
 				|| "$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote add origin "$FIRMWARE_GIT_URL" || Warn_Handler
 		fi
@@ -945,7 +955,8 @@ Firmware_Repo_Update ()
 				"$GITBIN" -C "$FIRMWARE_CACHE_DIR" -c gc.pruneExpire=now gc --auto --quiet || Warn_Handler
 			fi
 		else
-			cecho "[WARNING] Could not fetch from $FIRMWARE_GIT_URL; using the cached snapshot." boldyellow
+			cecho "[WARNING] Could not fetch linux-firmware; using the cached snapshot." boldyellow
+			cecho "          Source: $FIRMWARE_GIT_URL" boldyellow
 			FIRMWARE_FETCH_OK=false
 		fi
 	fi
@@ -954,7 +965,7 @@ Firmware_Repo_Update ()
 	# for 90 days, and linux-firmware blobs are large).
 	"$GITBIN" -C "$FIRMWARE_CACHE_DIR" config core.logAllRefUpdates false
 	if [ "$FIRMWARE_LEGACY" = "true" ]; then
-		cecho "[INFO] One-time cleanup of accumulated firmware snapshots in $FIRMWARE_CACHE_DIR..." cyan
+		cecho "[INFO] One-time cleanup of old git snapshots in $FIRMWARE_CACHE_DIR..." cyan
 		{ "$GITBIN" -C "$FIRMWARE_CACHE_DIR" reflog expire --expire=now --all \
 			&& "$GITBIN" -C "$FIRMWARE_CACHE_DIR" gc --prune=now --quiet; } || Warn_Handler
 	fi
@@ -990,7 +1001,7 @@ Firmware_Owned_Paths ()
 # BACKUP_DIR, so a device that turns out to need one can be restored.
 Firmware_Archive_Leftovers ()
 {
-	local owned known unowned leftovers count other_count bytes files dest="" path rel dir
+	local owned known unowned leftovers count other_count other_files bytes files dest="" path rel dir
 	# The checkout's own script at the top of FIRMWARE_ROOT is the old layout's
 	# fingerprint; no package installs it there.
 	if [ ! -f "$FIRMWARE_ROOT/copy-firmware.sh" ] \
@@ -1029,7 +1040,8 @@ Firmware_Archive_Leftovers ()
 			files="file"
 		fi
 		if [ "$DRY_RUN" = "true" ]; then
-			cecho "[DRY-RUN] Would move $count $files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to $BACKUP_DIR" cyan
+			cecho "[DRY-RUN] Would move $count $files ($(numfmt --to=si --suffix=B "$bytes")) from apt-up's old layout in $FIRMWARE_ROOT" cyan
+			cecho "[DRY-RUN] to $BACKUP_DIR" cyan
 		else
 			dest="$BACKUP_DIR/firmware-legacy-$(date '+%Y%m%d-%H%M%S')"
 			mkdir -p "$BACKUP_DIR"
@@ -1047,19 +1059,26 @@ Firmware_Archive_Leftovers ()
 					dir="${dir%/*}"
 				done
 			done
-			cecho "[INFO] Moved $count $files ($(numfmt --to=si --suffix=B "$bytes")) left in $FIRMWARE_ROOT by apt-up's old firmware layout to:" cyan
+			cecho "[INFO] Moved $count $files ($(numfmt --to=si --suffix=B "$bytes")) from apt-up's old layout in $FIRMWARE_ROOT to:" cyan
 			cecho "[INFO]   $dest" cyan
-			cecho "[INFO] Packaged firmware and $FIRMWARE_DEST cover what's in use; delete that directory once you're satisfied." cyan
+			cecho "[INFO] Packaged firmware and $FIRMWARE_DEST cover what's in use;" cyan
+			cecho "[INFO] delete the moved files once you're satisfied." cyan
 		fi
 	fi
 	if [ "$other_count" -gt 0 ]; then
+		other_files="files"
+		if [ "$other_count" -eq 1 ]; then
+			other_files="file"
+		fi
 		# This runs once, so keep a record of what stayed for a later look.
 		if [ "$DRY_RUN" != "true" ] && [ -n "$dest" ]; then
 			LC_ALL=C comm -23 "$unowned" "$known" > "$dest/left-in-place.txt"
-			cecho "[INFO] $other_count other unowned files in $FIRMWARE_ROOT don't come from linux-firmware as far as apt-up can tell; left alone, listed in:" cyan
+			cecho "[INFO] Left alone: $other_count other unowned $other_files in $FIRMWARE_ROOT," cyan
+			cecho "[INFO] not traceable to linux-firmware. Listed in:" cyan
 			cecho "[INFO]   $dest/left-in-place.txt" cyan
 		else
-			cecho "[INFO] $other_count other unowned files in $FIRMWARE_ROOT don't come from linux-firmware as far as apt-up can tell; left alone." cyan
+			cecho "[INFO] Left alone: $other_count other unowned $other_files in $FIRMWARE_ROOT," cyan
+			cecho "[INFO] not traceable to linux-firmware." cyan
 		fi
 	fi
 	rm -f "$owned" "$known" "$unowned" "$leftovers"
@@ -1099,11 +1118,12 @@ Firmware_Migrate_Legacy ()
 	# including alternatives-managed links that postinst scripts recreate.
 	if [ "${#fw_pkgs[@]}" -gt 0 ]; then
 		CURRENT_STEP="reinstalling distro firmware packages"
-		cecho "[INFO] Reinstalling firmware packages to restore $FIRMWARE_ROOT to its packaged state:" cyan
-		cecho "[INFO]   ${fw_pkgs[*]}" cyan
+		cecho "[INFO] Reinstalling firmware packages to restore $FIRMWARE_ROOT:" cyan
+		Wrap_List "[INFO]   " cyan "${fw_pkgs[@]}"
 		"$APTGETBIN" "${APT_UNATTENDED[@]}" install --reinstall "${fw_pkgs[@]}" || {
 			Warn_Handler
-			cecho "[INFO] Retry by hand later: apt-get install --reinstall ${fw_pkgs[*]}" cyan
+			cecho "[INFO] Retry by hand later:" cyan
+			cecho "[INFO]   apt-get install --reinstall ${fw_pkgs[*]}" cyan
 		}
 	fi
 }
@@ -1115,7 +1135,7 @@ Firmware_Install ()
 	# Refuse to replace an updates/ tree that apt-up didn't create.
 	if [ -d "$FIRMWARE_DEST" ] && [ ! -f "$FIRMWARE_STAMP" ] \
 		&& [ -n "$(find "$FIRMWARE_DEST" -mindepth 1 -print -quit 2>/dev/null)" ]; then
-		cecho "[ERROR] $FIRMWARE_DEST exists but wasn't created by apt-up; refusing to replace it." red
+		cecho "[ERROR] $FIRMWARE_DEST wasn't created by apt-up; refusing to replace it." red
 		cecho "        Move its contents elsewhere (or delete it) and run apt-up again." red
 		cecho "[WARNING] Skipping firmware installation." boldyellow
 		return 0
@@ -1190,8 +1210,9 @@ Update_Firmware_DryRun ()
 {
 	CURRENT_STEP="checking firmware update status (dry-run)"
 	local installed="" remote="" current_origin
+	local -a fw_list=()
 	if [ ! -x "$GITBIN" ]; then
-		cecho "[DRY-RUN] Would install git, clone $FIRMWARE_GIT_URL and install firmware into $FIRMWARE_DEST" cyan
+		cecho "[DRY-RUN] Would install git, then linux-firmware into $FIRMWARE_DEST" cyan
 		return 0
 	fi
 	if [ -f "$FIRMWARE_STAMP" ]; then
@@ -1199,29 +1220,35 @@ Update_Firmware_DryRun ()
 	fi
 	installed=${installed:-none}
 	if [ ! -d "$FIRMWARE_CACHE_DIR/.git" ]; then
-		cecho "[DRY-RUN] Would clone linux-firmware repository from $FIRMWARE_GIT_URL" cyan
+		cecho "[DRY-RUN] Would clone linux-firmware from:" cyan
+		cecho "[DRY-RUN]   $FIRMWARE_GIT_URL" cyan
 	else
 		current_origin=$("$GITBIN" -C "$FIRMWARE_CACHE_DIR" remote get-url origin 2>/dev/null || true)
 		if [ "$current_origin" != "$FIRMWARE_GIT_URL" ]; then
-			cecho "[DRY-RUN] Would switch firmware origin from $current_origin to $FIRMWARE_GIT_URL" cyan
+			cecho "[DRY-RUN] Would switch the firmware origin from:" cyan
+			cecho "[DRY-RUN]   $current_origin" cyan
+			cecho "[DRY-RUN] to:" cyan
+			cecho "[DRY-RUN]   $FIRMWARE_GIT_URL" cyan
 		fi
 	fi
 	# ls-remote queries the configured URL without writing anything locally.
 	remote=$(GIT_TERMINAL_PROMPT=0 "$GITBIN" ls-remote "$FIRMWARE_GIT_URL" refs/heads/main 2>/dev/null | cut -f1) || remote=""
 	if [ -z "$remote" ]; then
-		cecho "[DRY-RUN] Could not reach $FIRMWARE_GIT_URL" yellow
+		cecho "[DRY-RUN] Could not reach the linux-firmware remote:" yellow
+		cecho "[DRY-RUN]   $FIRMWARE_GIT_URL" yellow
 	elif [ "$remote" != "$installed" ] || [ ! -d "$FIRMWARE_DEST" ]; then
 		cecho "[DRY-RUN] New firmware available:" cyan
 		cecho "[DRY-RUN]   Installed: ${installed:0:12}" cyan
 		cecho "[DRY-RUN]   Remote:    ${remote:0:12}" cyan
-		cecho "[DRY-RUN] Would install it into $FIRMWARE_DEST and update initramfs for all kernels" cyan
+		cecho "[DRY-RUN] Would install it into $FIRMWARE_DEST and rebuild initramfs" cyan
 	else
 		cecho "[DRY-RUN] Firmware already up to date (${installed:0:12})" cyan
 	fi
 	if [ "$FIRMWARE_LEGACY" = "true" ]; then
-		cecho "[DRY-RUN] Would migrate from the legacy layout: remove unowned git copies from $FIRMWARE_ROOT" cyan
-		cecho "[DRY-RUN] that the new tree shadows, then reinstall these packages:" cyan
-		cecho "[DRY-RUN]   $(Firmware_Packages | tr '\n' ' ')" cyan
+		cecho "[DRY-RUN] Would migrate from the legacy layout: remove unowned git copies" cyan
+		cecho "[DRY-RUN] in $FIRMWARE_ROOT that the new tree shadows, then reinstall:" cyan
+		mapfile -t fw_list < <(Firmware_Packages)
+		Wrap_List "[DRY-RUN]   " cyan "${fw_list[@]}"
 	fi
 }
 
@@ -1233,7 +1260,7 @@ Firmware_Stale_Warning ()
 		return 0
 	fi
 	cecho "[WARNING] $FIRMWARE_DEST (synced $(date -r "$FIRMWARE_STAMP" '+%Y-%m-%d')) still overrides distro firmware." boldyellow
-	cecho "          Run 'apt-up --purge-firmware' to remove it and use packaged firmware only." boldyellow
+	cecho "          Run 'apt-up --purge-firmware' to go back to packaged firmware only." boldyellow
 }
 
 # --purge-firmware
@@ -1249,7 +1276,7 @@ Purge_Firmware ()
 		exit 1
 	fi
 	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Would remove $FIRMWARE_DEST and update initramfs for all kernels" cyan
+		cecho "[DRY-RUN] Would remove $FIRMWARE_DEST and rebuild initramfs" cyan
 		Firmware_Archive_Leftovers
 		return 0
 	fi
@@ -1269,10 +1296,12 @@ Purge_Firmware ()
 	CURRENT_STEP="updating initramfs after removing firmware"
 	Regenerate_Initramfs || Error_Handler
 	if [ -d "$FIRMWARE_CACHE_DIR" ]; then
-		cecho "[INFO] The git checkout in $FIRMWARE_CACHE_DIR was kept; delete it to reclaim the space." cyan
+		cecho "[INFO] Kept the git checkout in $FIRMWARE_CACHE_DIR;" cyan
+		cecho "[INFO] delete it to reclaim the space." cyan
 	fi
 	if [ "$ENABLE_FIRMWARE_UPDATE" != "false" ]; then
-		cecho "[INFO] Firmware updates are still enabled in $CONFIG_FILE; the next sync will reinstall the tree." cyan
+		cecho "[INFO] Firmware updates are still enabled in $CONFIG_FILE;" cyan
+		cecho "[INFO] the next sync will reinstall the tree." cyan
 	fi
 }
 
@@ -1388,9 +1417,9 @@ Kernel_Cleanup ()
 	# Nothing to do: one line, naming what's installed and what's running.
 	if [ "${#PACKAGES_TO_REMOVE[@]}" -eq 0 ]; then
 		if [ "${#KERNELS_TO_KEEP[@]}" -eq 1 ] && [ "${KERNELS_TO_KEEP[0]}" = "$CURRENT_KERNEL" ]; then
-			cecho "$prefix No old kernels or headers to remove (only $CURRENT_KERNEL installed)." cyan
+			cecho "$prefix No old kernels to remove (only $CURRENT_KERNEL installed)." cyan
 		else
-			cecho "$prefix No old kernels or headers to remove (installed: ${KERNELS_TO_KEEP[*]}; running $CURRENT_KERNEL)." cyan
+			cecho "$prefix No old kernels to remove (${#KERNELS_TO_KEEP[@]} installed, running $CURRENT_KERNEL)." cyan
 		fi
 		return 0
 	fi
@@ -1418,7 +1447,8 @@ Kernel_Cleanup ()
 
 	if [ "$INTERACTIVE" = "true" ]; then
 		echo
-		cecho "[WARNING] About to purge the above packages. Kernels kept: ${KERNELS_TO_KEEP[*]}" boldyellow
+		cecho "[WARNING] About to purge the above packages. Kernels kept:" boldyellow
+		Wrap_List "            " boldyellow "${KERNELS_TO_KEEP[@]}"
 		echo
 		Ask "==> Continue with kernel cleanup? [Y/n] "
 		case "$REPLY" in
@@ -1672,7 +1702,7 @@ Classify_Release ()
 					RELEASE_DERIV_MAJOR_TO=""
 					if [ "$RELEASE_BASE_CHANGED" = "true" ] && [ "${deriv[0]}" = "$RELEASE_DERIV_CODENAME" ]; then
 						RELEASE_STATE=inconsistent
-						RELEASE_MISMATCH="the $RELEASE_ORIGIN entries target ${base[0]}, but Linux Mint's still target ${deriv[0]}"
+						RELEASE_MISMATCH="$RELEASE_ORIGIN entries target ${base[0]}, but Mint's still target ${deriv[0]}"
 						return 0
 					fi
 					;;
@@ -1682,12 +1712,12 @@ Classify_Release ()
 					fi
 					if [ "$RELEASE_BASE_CHANGED" = "true" ] && [ "$series_changed" = "false" ]; then
 						RELEASE_STATE=inconsistent
-						RELEASE_MISMATCH="the $RELEASE_ORIGIN entries target ${base[0]}, but Linux Mint's still target a $RELEASE_DERIV_MAJOR_FROM.x release (${deriv[0]})"
+						RELEASE_MISMATCH="$RELEASE_ORIGIN entries target ${base[0]}, but Mint's still target $RELEASE_DERIV_MAJOR_FROM.x (${deriv[0]})"
 						return 0
 					fi
 					if [ "$RELEASE_BASE_CHANGED" = "false" ] && [ "$series_changed" = "true" ]; then
 						RELEASE_STATE=inconsistent
-						RELEASE_MISMATCH="the Linux Mint entries target Mint $to_v (${deriv[0]}), but the $RELEASE_ORIGIN entries still target ${base[0]}"
+						RELEASE_MISMATCH="Mint entries target $to_v (${deriv[0]}), but $RELEASE_ORIGIN entries still target ${base[0]}"
 						return 0
 					fi
 					;;
@@ -1728,9 +1758,11 @@ Release_Guard ()
 	Load_Upgrade_State
 	if [ -n "$PENDING_TO" ]; then
 		STOP_REASON="the upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish"
-		cecho "[ERROR] The upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish; a normal run won't touch a half-upgraded system." red
+		cecho "[ERROR] The upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish." red
+		cecho "        A normal run won't touch a half-upgraded system." red
 		cecho "        Finish it with: apt-up --dist-upgrade" red
-		cecho "        (If you abandoned it and restored $(Release_Label "$PENDING_FROM") yourself, delete $RELEASE_UPGRADE_STATE.)" red
+		cecho "        If you abandoned it and restored $(Release_Label "$PENDING_FROM") yourself, delete:" red
+		cecho "          $RELEASE_UPGRADE_STATE" red
 		RELEASE_GUARD_TRIPPED=true
 		return 0
 	fi
@@ -1744,17 +1776,17 @@ Release_Guard ()
 				return 0
 			fi
 			STOP_REASON="apt now targets $(Release_Label "$RELEASE_TARGET_KEY"), but $(Release_Label "$RELEASE_KEY") is installed"
-			cecho "[ERROR] $STOP_REASON. A normal run won't change releases." red
-			cecho "        To upgrade: apt-up --dist-upgrade" red
-			cecho "        To stay on $RELEASE_CODENAME: if your sources use a suite alias such as 'stable', it now" red
-			cecho "        means $RELEASE_TARGET; name $RELEASE_CODENAME instead." red
+			cecho "[ERROR] $STOP_REASON." red
+			cecho "        A normal run won't change releases. To upgrade: apt-up --dist-upgrade" red
+			cecho "        To stay on $RELEASE_CODENAME: if your sources use a suite alias such as" red
+			cecho "        'stable', it now means $RELEASE_TARGET; name $RELEASE_CODENAME instead." red
 			RELEASE_GUARD_TRIPPED=true
 			;;
 		mixed)
 			STOP_REASON="$RELEASE_MIXED_ORIGIN sources disagree on the release: $RELEASE_TARGET"
 			cecho "[ERROR] Your $STOP_REASON." red
 			if [ "$RELEASE_MIXED_ORIGIN" = "$RELEASE_ORIGIN" ]; then
-				cecho "        Point every $RELEASE_ORIGIN entry, security and updates included, at one codename." red
+				cecho "        Point every $RELEASE_ORIGIN entry, security and updates too, at one codename." red
 			else
 				cecho "        Point every $RELEASE_MIXED_ORIGIN entry at one codename." red
 			fi
@@ -1763,7 +1795,8 @@ Release_Guard ()
 		inconsistent)
 			STOP_REASON="$RELEASE_MISMATCH"
 			cecho "[ERROR] ${RELEASE_MISMATCH^}." red
-			cecho "        A change of Mint series moves both; point both at the new release, then use: apt-up --dist-upgrade" red
+			cecho "        A change of Mint series moves both; point both at the new release," red
+			cecho "        then use: apt-up --dist-upgrade" red
 			RELEASE_GUARD_TRIPPED=true
 			;;
 	esac
@@ -1779,6 +1812,24 @@ Join ()
 		out="${out%"$sep"}"
 	fi
 	printf '%s\n' "$out"
+}
+
+# Print words after a prefix, wrapped to 80 columns: package and kernel lists.
+Wrap_List ()
+{
+	local indent="$1" color="$2" line="" item
+	shift 2
+	for item in "$@"; do
+		if [ -z "$line" ]; then
+			line="$indent$item"
+		elif [ "$(( ${#line} + 1 + ${#item} ))" -gt 79 ]; then
+			cecho "$line" "$color"
+			line="$indent$item"
+		else
+			line+=" $item"
+		fi
+	done
+	[ -z "$line" ] || cecho "$line" "$color"
 }
 
 # apt size strings ("1,840 MB", "512 kB", "0 B") to bytes. apt uses SI units.
@@ -1797,7 +1848,7 @@ Preflight_Stop ()
 	local line first=true
 	for line in "$@"; do
 		if [ "$first" = "true" ]; then
-			STOP_REASON="${line%:}"
+			STOP_REASON="${line%[:;,]}"
 			cecho "[ERROR] $line" red
 			first=false
 		else
@@ -1963,10 +2014,12 @@ Release_Space_Check ()
 		mapfile -t lines <<< "$errors"
 		if [ "$stage" = "after-minimal" ]; then
 			Preflight_Stop "apt still can't work out the full upgrade:" "${lines[@]}" \
-				"Resolve it (a held or third-party package is the usual cause), then run --dist-upgrade again to resume."
+				"Resolve it (a held or third-party package is the usual cause), then" \
+				"run --dist-upgrade again to resume."
 		else
 			SPACE_RECHECK=true
-			cecho "[WARNING] apt can't work out the full upgrade yet; it's checked again after the minimal upgrade:" boldyellow
+			cecho "[WARNING] apt can't work out the full upgrade yet; it's checked again after" boldyellow
+			cecho "          the minimal upgrade:" boldyellow
 			for line in "${lines[@]}"; do
 				cecho "          $line" boldyellow
 			done
@@ -1988,17 +2041,18 @@ Release_Space_Check ()
 	cache_mnt=$(df --output=target "$cache" 2>/dev/null | awk 'NR == 2') || cache_mnt=""
 	usr_mnt=$(df --output=target /usr 2>/dev/null | awk 'NR == 2') || usr_mnt=""
 	if [ -z "$cache_free" ] || [ -z "$usr_free" ]; then
-		cecho "$prefix Space:    $dl to download, $inst more once installed" cyan
+		cecho "$prefix Space:    $dl to download, $inst to install" cyan
 		return 0
 	fi
 	if [ "$cache_mnt" = "$usr_mnt" ]; then
-		cecho "$prefix Space:    $dl to download, $inst more once installed; $(numfmt --to=si --suffix=B "$usr_free") free on $usr_mnt" cyan
+		cecho "$prefix Space:    $dl to download, $inst to install; $(numfmt --to=si --suffix=B "$usr_free") free on $usr_mnt" cyan
 		if [ "$((dl_b + inst_b))" -gt "$usr_free" ]; then
 			Preflight_Stop "Not enough space on $usr_mnt: the upgrade needs about $(numfmt --to=si --suffix=B "$((dl_b + inst_b))")." \
 				"Free some space (old kernels, apt-get clean) and run it again."
 		fi
 	else
-		cecho "$prefix Space:    $dl to download ($(numfmt --to=si --suffix=B "$cache_free") free on $cache_mnt), $inst more once installed ($(numfmt --to=si --suffix=B "$usr_free") free on $usr_mnt)" cyan
+		cecho "$prefix Space:    $dl to download; $(numfmt --to=si --suffix=B "$cache_free") free on $cache_mnt" cyan
+		cecho "$prefix           $inst to install; $(numfmt --to=si --suffix=B "$usr_free") free on $usr_mnt" cyan
 		if [ "$dl_b" -gt "$cache_free" ]; then
 			Preflight_Stop "Not enough space on $cache_mnt for the downloads ($dl)."
 		fi
@@ -2017,13 +2071,16 @@ Release_Path_Check ()
 	local from="$RELEASE_BASE_VERSION" to fy fm ty tm from_n to_n next_n lts_n based=""
 	if [ -n "$RELEASE_DERIV_MAJOR_TO" ]; then
 		if [ -n "$RELEASE_DERIV_VERSION" ] && "$DPKGBIN" --compare-versions "$RELEASE_DERIV_VERSION_TO" lt "$RELEASE_DERIV_VERSION"; then
-			Preflight_Stop "apt targets Linux Mint $RELEASE_DERIV_VERSION_TO, older than the installed $RELEASE_DERIV_VERSION; releases can't be downgraded."
+			Preflight_Stop "apt targets Linux Mint $RELEASE_DERIV_VERSION_TO, older than the installed $RELEASE_DERIV_VERSION." \
+				"Releases can't be downgraded."
 			return 0
 		elif [ "$RELEASE_DERIV_MAJOR_TO" -lt "$RELEASE_DERIV_MAJOR_FROM" ]; then
-			Preflight_Stop "apt targets Linux Mint $RELEASE_DERIV_MAJOR_TO, older than the installed $RELEASE_DERIV_VERSION; releases can't be downgraded."
+			Preflight_Stop "apt targets Linux Mint $RELEASE_DERIV_MAJOR_TO, older than the installed $RELEASE_DERIV_VERSION." \
+				"Releases can't be downgraded."
 			return 0
 		elif [ "$RELEASE_DERIV_MAJOR_TO" -gt "$((RELEASE_DERIV_MAJOR_FROM + 1))" ]; then
-			Preflight_Stop "Linux Mint upgrades one series at a time: $RELEASE_DERIV_MAJOR_FROM → $((RELEASE_DERIV_MAJOR_FROM + 1)) first, not straight to $RELEASE_DERIV_MAJOR_TO."
+			Preflight_Stop "Linux Mint upgrades one series at a time: $RELEASE_DERIV_MAJOR_FROM → $RELEASE_DERIV_MAJOR_TO skips one." \
+				"Upgrade to $((RELEASE_DERIV_MAJOR_FROM + 1)) first."
 			return 0
 		fi
 	fi
@@ -2045,14 +2102,15 @@ Release_Path_Check ()
 				return 0
 			fi
 			if [ "$to" -lt "$from" ]; then
-				Preflight_Stop "apt targets $RELEASE_ORIGIN $to, older than the installed $RELEASE_ORIGIN $from$based; releases can't be downgraded."
+				Preflight_Stop "apt targets $RELEASE_ORIGIN $to, older than the installed $RELEASE_ORIGIN $from$based." \
+					"Releases can't be downgraded."
 			elif [ "$to" -gt "$((from + 1))" ]; then
-				Preflight_Stop "$RELEASE_ORIGIN upgrades one release at a time$based: $from → $((from + 1)) first, not straight to $to." \
+				Preflight_Stop "$RELEASE_ORIGIN upgrades one release at a time$based: $from → $to skips one." \
 					"Point the $RELEASE_ORIGIN entries at the next release, upgrade, then repeat."
 			elif [ "$RELEASE_ORIGIN" = "Devuan" ] && [ "$to" -ge 6 ] && [ ! -L /bin ]; then
 				# Devuan 6 Excalibur made a merged /usr compulsory.
 				Preflight_Stop "Devuan $to requires a merged /usr, and /bin here is still a directory." \
-					"Install usrmerge first (apt-get install usrmerge), then run --dist-upgrade again."
+					"Run 'apt-get install usrmerge' first, then --dist-upgrade again."
 			fi
 			;;
 		Ubuntu)
@@ -2072,9 +2130,11 @@ Release_Path_Check ()
 				lts_n=$(( (10#$fy + 2) * 100 + 4 ))
 			fi
 			if [ "$to_n" -lt "$from_n" ]; then
-				Preflight_Stop "apt targets Ubuntu $to, older than the installed $from$based; releases can't be downgraded."
+				Preflight_Stop "apt targets Ubuntu $to, older than the installed $from$based." \
+					"Releases can't be downgraded."
 			elif [ "$to_n" -ne "$next_n" ] && [ "$to_n" -ne "$lts_n" ]; then
-				Preflight_Stop "Ubuntu upgrades to the next release, or from an LTS to the next LTS; $from → $to is neither$based." \
+				Preflight_Stop "Ubuntu $from → $to isn't a supported upgrade$based." \
+					"Ubuntu upgrades to the next release, or from an LTS to the next LTS." \
 					"Upgrade to $(printf '%d.%02d' "$((next_n / 100))" "$((next_n % 100))") first."
 			fi
 			;;
@@ -2087,6 +2147,7 @@ Release_Path_Check ()
 Release_Preflight ()
 {
 	local prefix="$1" audit line pkg ver avail org suites stale count pkgs_from what stale_any
+	local ow sw mw mark pad budget shown more try
 	local -a holds=() lines=() newer=() archives=() from=()
 	PREFLIGHT_BLOCKED=false
 	STOP_REASON=""
@@ -2094,11 +2155,12 @@ Release_Preflight ()
 	CURRENT_STEP="checking the system before the release upgrade"
 
 	if ! Detect_Installed_Release; then
-		Preflight_Stop "Can't tell which release is installed: /etc/os-release has no usable codename."
+		Preflight_Stop "Can't tell which release is installed." \
+			"/etc/os-release has no usable codename."
 		return 0
 	fi
 	if [ "$RELEASE_STABLE" != "true" ]; then
-		Preflight_Stop "$RELEASE_NAME follows a moving suite (testing/unstable); there's no release to upgrade to." \
+		Preflight_Stop "$RELEASE_NAME is rolling; there's no release to upgrade to." \
 			"A normal apt-up run already keeps it current."
 		return 0
 	fi
@@ -2113,14 +2175,17 @@ Release_Preflight ()
 	if [ -n "$PENDING_TO" ]; then
 		if [ "$RELEASE_STATE" = "mixed" ] || [ "$RELEASE_STATE" = "unknown" ] || [ "$RELEASE_STATE" = "inconsistent" ] \
 			|| [ "$RELEASE_TARGET_KEY" != "$PENDING_TO" ]; then
-			Preflight_Stop "The upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish, but apt now targets ${RELEASE_TARGET_KEY:-${RELEASE_TARGET:-no $RELEASE_ORIGIN release}}." \
-				"Point the entries back at $(Release_Label "$PENDING_TO"), then run --dist-upgrade again to finish it." \
-				"(If you abandoned it and restored $(Release_Label "$PENDING_FROM") yourself, delete $RELEASE_UPGRADE_STATE.)"
+			Preflight_Stop "The upgrade from $(Release_Label "$PENDING_FROM") to $(Release_Label "$PENDING_TO") didn't finish." \
+				"apt now targets ${RELEASE_TARGET_KEY:-${RELEASE_TARGET:-no $RELEASE_ORIGIN release}}." \
+				"Point the entries back at $(Release_Label "$PENDING_TO"), then run --dist-upgrade again." \
+				"If you abandoned it and restored $(Release_Label "$PENDING_FROM") yourself, delete:" \
+				"  $RELEASE_UPGRADE_STATE"
 			return 0
 		fi
 		RESUMING=true
 		PREFLIGHT_FROM="$PENDING_FROM"
-		cecho "$prefix Release:  resuming $(Release_Label "$PENDING_FROM") → $(Release_Label "$PENDING_TO") (now reports: $RELEASE_NAME)" cyan
+		cecho "$prefix Release:  resuming $(Release_Label "$PENDING_FROM") → $(Release_Label "$PENDING_TO")" cyan
+		cecho "$prefix           (/etc/os-release now reports: $RELEASE_NAME)" cyan
 	else
 		case "$RELEASE_STATE" in
 			unknown)
@@ -2130,7 +2195,7 @@ Release_Preflight ()
 			mixed)
 				if [ "$RELEASE_MIXED_ORIGIN" = "$RELEASE_ORIGIN" ]; then
 					Preflight_Stop "Your $RELEASE_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
-						"Point every $RELEASE_ORIGIN entry, security and updates included, at the same codename."
+						"Point every $RELEASE_ORIGIN entry, security and updates too, at one codename."
 				else
 					Preflight_Stop "Your $RELEASE_MIXED_ORIGIN sources disagree on the release: $RELEASE_TARGET" \
 						"Point every $RELEASE_MIXED_ORIGIN entry at the same codename."
@@ -2139,18 +2204,20 @@ Release_Preflight ()
 				;;
 			inconsistent)
 				Preflight_Stop "${RELEASE_MISMATCH^}." \
-					"A change of Mint series moves both: point the Mint and $RELEASE_ORIGIN entries at the same new release."
+					"A change of Mint series moves both: point the Mint and $RELEASE_ORIGIN entries" \
+					"at the same new release."
 				return 0
 				;;
 			same)
 				if [ -n "$audit" ] || ! "$APTGETBIN" check >/dev/null 2>&1; then
 					# Most likely an upgrade started outside apt-up, interrupted after
 					# base-files moved /etc/os-release on.
-					Preflight_Stop "apt targets $(Release_Label "$RELEASE_KEY"), which /etc/os-release reports as installed, but packages are unconfigured or broken." \
+					Preflight_Stop "Some packages are unconfigured or broken." \
+						"apt already targets $(Release_Label "$RELEASE_KEY"), the installed release." \
 						"To finish an interrupted upgrade started outside apt-up:" \
 						"  dpkg --configure -a && apt-get -f install && apt-get full-upgrade"
 				else
-					Preflight_Stop "apt sources still target $(Release_Label "$RELEASE_KEY"), the installed release; there's nothing to upgrade to." \
+					Preflight_Stop "apt sources still target $(Release_Label "$RELEASE_KEY"), the installed release." \
 						"Point the entries at the new release, then run --dist-upgrade again."
 				fi
 				return 0
@@ -2165,10 +2232,11 @@ Release_Preflight ()
 
 	if [ -n "$audit" ]; then
 		if [ "$RESUMING" = "true" ]; then
-			cecho "[WARNING] dpkg left packages unconfigured; resuming runs dpkg --configure -a first." boldyellow
+			cecho "[WARNING] dpkg left packages unconfigured; running dpkg --configure -a first." boldyellow
 		else
 			mapfile -t lines < <(printf '%s\n' "$audit" | sed '/^$/d' | head -n 15)
-			Preflight_Stop "dpkg reports unfinished or broken packages; fix them first (often: dpkg --configure -a)." "${lines[@]}"
+			Preflight_Stop "dpkg reports unfinished or broken packages; fix them first:" "${lines[@]}" \
+				"(Often: dpkg --configure -a)"
 			return 0
 		fi
 	fi
@@ -2177,11 +2245,11 @@ Release_Preflight ()
 	if [ "$RESUMING" != "true" ] && [ "$RELEASE_BASE_CHANGED" = "true" ]; then
 		case "$RELEASE_ID" in
 			ubuntu)
-				cecho "$prefix do-release-upgrade would also apply per-release fixes; check whether any apply here:" cyan
+				cecho "$prefix do-release-upgrade would also apply per-release fixes; check these:" cyan
 				cecho "$prefix   https://git.launchpad.net/ubuntu-release-upgrader/tree/DistUpgrade/DistUpgradeQuirks.py" cyan
 				;;
 			linuxmint)
-				cecho "$prefix Linux Mint supports major upgrades only from the last point release of a series (installed: $RELEASE_DERIV_VERSION)." cyan
+				cecho "$prefix Mint upgrades only from a series' last point release; this is $RELEASE_DERIV_VERSION." cyan
 				;;
 		esac
 	fi
@@ -2196,9 +2264,11 @@ Release_Preflight ()
 	mapfile -t newer < <(Local_Package_Report | awk '$1 == "newer" { print $2 " " $3 " " $4 }')
 	if [ "${#newer[@]}" -gt 0 ]; then
 		if [ "${#newer[@]}" -eq 1 ]; then
-			cecho "[WARNING] 1 installed package is newer than anything in the new release; the upgrade leaves it as it is:" boldyellow
+			cecho "[WARNING] 1 installed package is newer than anything in the new release;" boldyellow
+			cecho "          the upgrade leaves it as it is:" boldyellow
 		else
-			cecho "[WARNING] ${#newer[@]} installed packages are newer than anything in the new release; the upgrade leaves them as they are:" boldyellow
+			cecho "[WARNING] ${#newer[@]} installed packages are newer than anything in the new release;" boldyellow
+			cecho "          the upgrade leaves them as they are:" boldyellow
 		fi
 		for line in "${newer[@]:0:10}"; do
 			read -r pkg ver avail <<< "$line"
@@ -2208,52 +2278,86 @@ Release_Preflight ()
 			cecho "            ... and $(( ${#newer[@]} - 10 )) more" boldyellow
 		fi
 		read -r pkg ver avail <<< "${newer[0]}"
-		cecho "          To switch one to the release's version: apt-get install --allow-downgrades $pkg=$avail" boldyellow
+		cecho "          To switch one to the release's version:" boldyellow
+		cecho "            apt-get install --allow-downgrades $pkg=$avail" boldyellow
 	fi
 
 	# Every non-distro archive, so a repo added for one package and long
 	# forgotten gets a look before the upgrade.
 	mapfile -t archives < <(Archive_Report "$PREFLIGHT_FROM")
 	if [ "${#archives[@]}" -gt 0 ]; then
-		cecho "$prefix Other archives in your sources (${#archives[@]}):" cyan
+		cecho "$prefix Other archives in your sources (${#archives[@]}), with what's installed from each:" cyan
+		# Columns sized to the data; package names only as far as 80 columns allow.
+		ow=0 sw=0 mw=0
+		for line in "${archives[@]}"; do
+			IFS=$'\t' read -r org suites stale count pkgs_from <<< "$line"
+			[ "${#org}" -le "$ow" ] || ow=${#org}
+			[ "${#suites}" -le "$sw" ] || sw=${#suites}
+			[ "$stale" = "-" ] || mw=2
+		done
+		budget=$((79 - 9 - ow - 2 - sw - mw - 2))
 		stale_any=false
 		for line in "${archives[@]}"; do
 			IFS=$'\t' read -r org suites stale count pkgs_from <<< "$line"
+			# The marker sits right after the suite; pad by its width, not its bytes.
+			mark=""
+			pad=$((sw + mw - ${#suites}))
+			if [ "$stale" != "-" ]; then
+				mark=" ←"
+				pad=$((pad - 2))
+			fi
 			if [ "$count" -eq 0 ]; then
-				what="nothing installed from it"
+				what="(nothing installed)"
 			else
 				read -r -a from <<< "$pkgs_from"
-				what="$count installed: $(Join ' ' "${from[@]:0:3}")"
-				if [ "$count" -gt 3 ]; then
-					what+=" +$((count - 3)) more"
+				what=""
+				shown=0
+				for pkg in "${from[@]}"; do
+					more=""
+					if [ "$((shown + 1))" -lt "$count" ]; then
+						more=" +$((count - shown - 1)) more"
+					fi
+					try="${what:+$what }$pkg"
+					[ "$(( ${#try} + ${#more} ))" -le "$budget" ] || break
+					what="$try"
+					shown=$((shown + 1))
+				done
+				if [ "$shown" -eq 0 ]; then
+					what="$count installed"
+				elif [ "$shown" -lt "$count" ]; then
+					what+=" +$((count - shown)) more"
 				fi
 			fi
-			line=$(printf '%-20s %-18s %s' "$org" "$suites" "$what")
+			line=$(printf "%-${ow}s  %s%*s  %s" "$org" "$suites$mark" "$pad" "" "$what")
 			if [ "$stale" != "-" ]; then
-				cecho "         $line  ← still on $stale" boldyellow
+				cecho "         $line" boldyellow
 				stale_any=true
 			else
 				cecho "         $line" cyan
 			fi
 		done
 		if [ "$stale_any" = "true" ]; then
-			cecho "[WARNING] Marked archives won't follow the upgrade; point them at the new release where they offer it." boldyellow
+			cecho "[WARNING] Archives marked ← still name the old release and won't follow" boldyellow
+			cecho "          the upgrade; point them at the new release where they offer it." boldyellow
 		fi
 	fi
 	if [ -x "$APTMARKBIN" ]; then
 		mapfile -t holds < <({ "$APTMARKBIN" showhold 2>/dev/null || true; } | sed '/^$/d')
 	fi
 	if [ "${#holds[@]}" -gt 0 ]; then
-		cecho "[WARNING] Held packages won't be upgraded and can block the upgrade: $(Join ' ' "${holds[@]}")" boldyellow
+		cecho "[WARNING] Held packages won't be upgraded and can block the upgrade:" boldyellow
+		Wrap_List "            " boldyellow "${holds[@]}"
 	fi
 	Check_Session
 	if [ "$SESSION_SSH_BARE" = "true" ]; then
-		cecho "[WARNING] Running over SSH outside tmux/screen; a dropped connection would interrupt dpkg." boldyellow
+		cecho "[WARNING] SSH without tmux/screen: a dropped connection would interrupt dpkg." boldyellow
 	fi
 	if [ "$RELEASE_ID" = "debian" ]; then
-		cecho "$prefix Back up first, and read the release notes: https://www.debian.org/releases/$RELEASE_TARGET/releasenotes" cyan
+		cecho "$prefix Back up first, and read the release notes:" cyan
+		cecho "$prefix   https://www.debian.org/releases/$RELEASE_TARGET/releasenotes" cyan
 	elif [ "$RELEASE_ID" = "devuan" ]; then
-		cecho "$prefix Back up first, and read the upgrade guide: https://www.devuan.org/os/documentation/install-guides/$RELEASE_TARGET/upgrade-to-$RELEASE_TARGET" cyan
+		cecho "$prefix Back up first, and read the upgrade guide:" cyan
+		cecho "$prefix   https://www.devuan.org/os/documentation/install-guides/$RELEASE_TARGET/upgrade-to-$RELEASE_TARGET" cyan
 	else
 		cecho "$prefix Back up first, and read the release notes for $(Release_Label "$RELEASE_TARGET_KEY")." cyan
 	fi
@@ -2354,13 +2458,15 @@ Release_Upgrade_Summary ()
 
 	Detect_Installed_Release || true
 	if [ "$UPGRADE_DONE" != "true" ]; then
-		cecho "[ERROR] The upgrade to $(Release_Label "$UPGRADE_TO") didn't finish. Don't reboot until it does." red
+		cecho "[ERROR] The upgrade to $(Release_Label "$UPGRADE_TO") didn't finish." red
+		cecho "        Don't reboot until it does." red
 		cecho "        Fix what stopped it, then run 'apt-up --dist-upgrade' again to resume." red
 	elif [ "$RELEASE_KEY" != "$UPGRADE_FROM" ]; then
 		cecho "[INFO] Upgraded $(Release_Label "$UPGRADE_FROM") → $(Release_Label "$RELEASE_KEY"): $RELEASE_NAME" boldgreen
-		cecho "[IMPORTANT] Reboot soon: kernel $(uname -r) was loaded before the upgrade." boldmagenta
+		cecho "[IMPORTANT] Reboot soon: kernel $(uname -r) predates the upgrade." boldmagenta
 	else
-		cecho "[WARNING] /etc/os-release still reports $(Release_Label "$UPGRADE_FROM"); check that the upgrade completed." boldyellow
+		cecho "[WARNING] /etc/os-release still reports $(Release_Label "$UPGRADE_FROM");" boldyellow
+		cecho "          check that the upgrade completed." boldyellow
 	fi
 
 	# dpkg renames files into place, which sets ctime (mtime comes from the
@@ -2409,11 +2515,11 @@ Release_Upgrade_Summary ()
 		fi
 	fi
 	if [ "${#local_pkgs[@]}" -gt 0 ]; then
-		cecho "[INFO] Installed but in no configured archive (${#local_pkgs[@]}); remove what you don't need:" cyan
+		cecho "[INFO] In no configured archive (${#local_pkgs[@]}); remove what you don't need:" cyan
 		if [ "${#local_pkgs[@]}" -gt 15 ]; then
-			cecho "         $(Join ' ' "${local_pkgs[@]:0:15}") ... and $(( ${#local_pkgs[@]} - 15 )) more" cyan
+			Wrap_List "         " cyan "${local_pkgs[@]:0:15}" "... and $(( ${#local_pkgs[@]} - 15 )) more"
 		else
-			cecho "         $(Join ' ' "${local_pkgs[@]}")" cyan
+			Wrap_List "         " cyan "${local_pkgs[@]}"
 		fi
 	fi
 	autoremove=$({ "$APTGETBIN" -s autoremove 2>/dev/null || true; } | awk '/^Remv/ { n++ } END { print n + 0 }')
@@ -2423,7 +2529,8 @@ Release_Upgrade_Summary ()
 	# shellcheck disable=SC2016
 	rc=$({ "$DPKGQUERYBIN" -W -f='${db:Status-Abbrev}\n' 2>/dev/null || true; } | awk '/^rc/ { n++ } END { print n + 0 }')
 	if [ "$rc" -gt 0 ]; then
-		cecho "[INFO] $rc removed packages left their config files behind; review with: apt list '?config-files'" cyan
+		cecho "[INFO] $rc removed packages left their config files behind; review with:" cyan
+		cecho "[INFO]   apt list '?config-files'" cyan
 	fi
 	echo
 }
@@ -2456,7 +2563,8 @@ Dist_Upgrade_DryRun ()
 	remove_count="${#removals[@]}"
 	cecho "[DRY-RUN] Would upgrade $upgrade_count, install $install_count new, remove $remove_count" cyan
 	if [ "$remove_count" -gt 0 ]; then
-		cecho "[DRY-RUN] Removals: $(Join ' ' "${removals[@]}")" cyan
+		cecho "[DRY-RUN] Removals:" cyan
+		Wrap_List "[DRY-RUN]   " cyan "${removals[@]}"
 	fi
 }
 
@@ -2510,19 +2618,38 @@ System_Update ()
 			fi
 			# Show the plan aptitude would carry out: when its resolver steps in, the
 			# first plan printed is one it rejected, so start at the last
-			# resolution. Progress chatter and size lines are dropped.
+			# resolution. Progress chatter and size lines are dropped. Without a
+			# terminal aptitude prints each package list on one line, so wrap them.
 			preview=$(printf '%s\n' "$UPGRADE_OUTPUT" | awk '
-				{ line[NR] = $0 }
+				function wrap(s,   n, w, i, out) {
+					n = split(s, w, " ")
+					out = " "
+					for (i = 1; i <= n; i++) {
+						if (length(out) > 2 && length(out) + 1 + length(w[i]) > 79) {
+							print out
+							out = " "
+						}
+						out = out " " w[i]
+					}
+					if (length(out) > 2)
+						print out
+				}
+				{ sub(/[[:space:]]+$/, ""); line[NR] = $0 }
 				/^The following actions will resolve these dependencies/ { start = NR }
 				END {
-					for (i = (start ? start : 1); i <= NR; i++)
-						if (line[i] !~ /^(Need to get|After this|Do you want|Accept this solution|Would download|Reading |Building |Initializing |Writing |[[:space:]]*$)/)
+					for (i = (start ? start : 1); i <= NR; i++) {
+						if (line[i] ~ /^(Need to get|After this|Do you want|Accept this solution|Would download|Reading |Building |Initializing |Writing |$)/)
+							continue
+						if (line[i] ~ /^  [^ ]/ && length(line[i]) > 79)
+							wrap(line[i])
+						else
 							print line[i]
+					}
 				}')
-			printf '%s\n' "$preview" | head -n 20
+			printf '%s\n' "$preview" | head -n 40
 			shown_lines=$(printf '%s\n' "$preview" | awk 'END { print NR }')
-			if [ "$shown_lines" -gt 20 ]; then
-				cecho "[DRY-RUN] ... ($((shown_lines - 20)) more lines)" cyan
+			if [ "$shown_lines" -gt 40 ]; then
+				cecho "[DRY-RUN] ... ($((shown_lines - 40)) more lines)" cyan
 			fi
 			if [ "$((upgrade_count + install_count + remove_count))" -eq 0 ]; then
 				cecho "[DRY-RUN] Summary: nothing would change; $held_count held back" cyan
@@ -2626,13 +2753,14 @@ Flatpak_Cleanup ()
 	done
 	if [ "${#owners[@]}" -gt 0 ]; then
 		cecho "[WARNING] These users have per-user Flatpak apps: ${owners[*]}" boldyellow
-		cecho "          Flatpak can't see which system runtimes those apps use when run as root," boldyellow
-		cecho "          so some of the runtimes above may still be needed." boldyellow
+		cecho "          Flatpak can't see which system runtimes those apps use when run as" boldyellow
+		cecho "          root, so some of the runtimes above may still be needed." boldyellow
 	fi
 
 	if [ "$DRY_RUN" = "true" ]; then
 		if [ "${#owners[@]}" -gt 0 ] && [ "$INTERACTIVE" = "false" ] && [ "$FLATPAK_CLEANUP_WITH_USER_APPS" != "true" ]; then
-			cecho "[DRY-RUN] An unattended run would leave them in place (FLATPAK_CLEANUP_WITH_USER_APPS=false)" cyan
+			cecho "[DRY-RUN] An unattended run would leave them in place" cyan
+			cecho "[DRY-RUN] (FLATPAK_CLEANUP_WITH_USER_APPS=false)" cyan
 		elif [ "${#owners[@]}" -gt 0 ] && [ "$INTERACTIVE" = "true" ]; then
 			cecho "[DRY-RUN] Would ask before removing them" cyan
 		else
@@ -2649,8 +2777,10 @@ Flatpak_Cleanup ()
 				*) cecho "[INFO] Unused Flatpak runtimes left in place." cyan; return 0 ;;
 			esac
 		else
-			cecho "[INFO] Left in place in unattended runs (set FLATPAK_CLEANUP_WITH_USER_APPS=true to remove them)." cyan
-			cecho "[INFO] To remove them by hand once you've checked: flatpak uninstall --unused --system" cyan
+			cecho "[INFO] Left in place in unattended runs." cyan
+			cecho "[INFO] FLATPAK_CLEANUP_WITH_USER_APPS=true removes them." cyan
+			cecho "[INFO] To remove them by hand once you've checked:" cyan
+			cecho "[INFO]   flatpak uninstall --unused --system" cyan
 			return 0
 		fi
 	fi
@@ -2741,7 +2871,8 @@ Flatpak_Data_Cleanup ()
 		cecho "[INFO] Left in place in unattended runs; run apt-up interactively to remove it." cyan
 		return 0
 	fi
-	cecho "[INFO] Each app's config/ is archived under $BACKUP_DIR first; data/ and cache/ are deleted." cyan
+	cecho "[INFO] Each app's config/ is archived under $BACKUP_DIR first;" cyan
+	cecho "[INFO] data/ and cache/ are deleted." cyan
 	Ask "==> Remove it? [y/N] "
 	case "$REPLY" in
 		[yY]|[yY][eE][sS]) ;;
@@ -2825,12 +2956,12 @@ Firmware_Update_Section ()
 			if [ "$FIRMWARE_LEGACY" = "true" ]; then
 				reason="Migrating firmware from the old layout into $FIRMWARE_DEST."
 			elif [ -n "$new_kernels" ]; then
-				reason="Kernel installed since the last firmware sync, pairing a firmware update with it."
+				reason="New kernel since the last firmware sync; updating firmware to match."
 			elif [ -f "$FIRMWARE_STAMP" ] && [ ! -d "$FIRMWARE_DEST" ]; then
 				reason="Installed firmware tree is missing, reinstalling."
 			elif [ "$DRY_RUN" = "true" ] && [[ "${UPGRADE_OUTPUT:-}${FULL_UPGRADE_SIM:-}" == *linux-image* ]]; then
 				# Nothing was installed, so the simulated upgrade output stands in.
-				reason="Kernel update pending, firmware update would be paired with it."
+				reason="Kernel update pending; firmware would be updated to match."
 			fi
 			if [ -z "$reason" ]; then
 				Print_Header "Skipping firmware updates..."

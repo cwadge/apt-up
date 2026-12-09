@@ -116,17 +116,19 @@ sudo apt-up --no-interactive
 --cache-clean        Clean the apt package cache
 --run-hooks          Run scripts in hook directories
 --dry-run            Show what would be done without making changes
---dry-run-hooks      Run hook scripts in dry-run mode (default; IS_DRY_RUN=true is exported)
+--dry-run-hooks      Run hook scripts in dry-run mode, with IS_DRY_RUN=true
+                     (default)
 --no-dry-run-hooks   List hooks in dry-run mode but do not execute them
 --help               Display this help message
 
 Maintenance actions (run instead of an update):
 --install            Create the config file, hook directories and sample hook
                      where missing. Never overwrites anything that exists.
---reset-config       Restore /etc/apt-up.conf to defaults. The current file is
-                     archived under /var/backups/apt-up first; hooks are not touched.
---purge-firmware     Remove the git firmware tree from /lib/firmware/updates and
-                     fall back to distro-packaged firmware.
+--reset-config       Restore /etc/apt-up.conf to defaults. The current file
+                     is archived under /var/backups/apt-up first; hooks are
+                     not touched.
+--purge-firmware     Remove the git firmware tree from /lib/firmware/updates
+                     and fall back to distro-packaged firmware.
 ```
 Command-line options override the config file.
 
@@ -187,7 +189,8 @@ Uninstalling a Flatpak app normally leaves its data behind in `~/.var/app/<app-i
 [INFO]   gen             2.1G  com.example.OldGame
 [INFO]   chris            48M  org.example.Editor
 [INFO]   Total: 2.2G
-[INFO] Each app's config/ is archived under /var/backups/apt-up first; data/ and cache/ are deleted.
+[INFO] Each app's config/ is archived under /var/backups/apt-up first;
+[INFO] data/ and cache/ are deleted.
 ==> Remove it? [y/N]
 ```
 
@@ -291,7 +294,7 @@ echo "Performing custom action..."
 If a hook runs during dry-run but contains no reference to `IS_DRY_RUN`, apt-up prints a warning to flag that it may not be dry-run-aware:
 
 ```
-[WARNING] Hook '50-legacy-hook' does not check IS_DRY_RUN and may make unintended changes
+[WARNING] Hook '50-legacy-hook' ignores IS_DRY_RUN; it may make real changes.
 ```
 
 To skip hook execution entirely during dry-run (listing hooks instead), use `--no-dry-run-hooks` on the command line or set `DRY_RUN_HOOKS=false` in `/etc/apt-up.conf`:
@@ -371,11 +374,11 @@ The following packages will be upgraded:
 ╔════════════════════════════════════════════════════════════════╗
 ║                  Checking firmware status...                   ║
 ╚════════════════════════════════════════════════════════════════╝
-[INFO] Kernel update pending, firmware update would be paired with it.
+[INFO] Kernel update pending; firmware would be updated to match.
 [DRY-RUN] New firmware available:
 [DRY-RUN]   Installed: 2208e9f1c3a4
 [DRY-RUN]   Remote:    38de2359e280
-[DRY-RUN] Would install it into /lib/firmware/updates and update initramfs for all kernels
+[DRY-RUN] Would install it into /lib/firmware/updates and rebuild initramfs
 ╔════════════════════════════════════════════════════════════════╗
 ║                 Running post-update scripts...                 ║
 ╚════════════════════════════════════════════════════════════════╝
@@ -421,15 +424,17 @@ Then it asks once, naming the transition:
 
 ```
 [INFO] Release:  Debian GNU/Linux 13 (trixie) → forky
-[INFO] Space:    1,840 MB to download, 4,210 MB more once installed; 33GB free on /
-[INFO] Other archives in your sources (5):
-         Debian Backports     trixie-backports   1 installed: libfoo1  ← still on trixie
-         Docker               trixie             2 installed: docker-ce docker-ce-cli  ← still on trixie
-         Google LLC           stable             nothing installed from it
-         Spotify              stable             1 installed: spotify-client
-         XanMod               releases           4 installed: linux-xanmod-x64v3 linux-image-6.17.9-x64v3-xanmod1 linux-headers-6.17.9-x64v3-xanmod1 +1 more
-[WARNING] Marked archives won't follow the upgrade; point them at the new release where they offer it.
-[INFO] Back up first, and read the release notes: https://www.debian.org/releases/forky/releasenotes
+[INFO] Space:    1,840 MB to download, 4,210 MB to install; 33GB free on /
+[INFO] Other archives in your sources (5), with what's installed from each:
+         Debian Backports  trixie-backports ←  libfoo1
+         Docker            trixie ←            docker-ce docker-ce-cli
+         Google LLC        stable              (nothing installed)
+         Spotify           stable              spotify-client
+         XanMod            releases            linux-xanmod-x64v3 +3 more
+[WARNING] Archives marked ← still name the old release and won't follow
+          the upgrade; point them at the new release where they offer it.
+[INFO] Back up first, and read the release notes:
+[INFO]   https://www.debian.org/releases/forky/releasenotes
 
 ==> Upgrade trixie → forky? [y/N]
 ```
@@ -466,16 +471,17 @@ A summary is printed at the very end of the run, so it doesn't scroll away:
 ║                    Release upgrade summary                     ║
 ╚════════════════════════════════════════════════════════════════╝
 [INFO] Upgraded trixie → forky: Debian GNU/Linux 14 (forky)
-[IMPORTANT] Reboot soon: kernel 6.12.57+deb13-amd64 was loaded before the upgrade.
+[IMPORTANT] Reboot soon: kernel 6.12.57+deb13-amd64 predates the upgrade.
 [WARNING] New config versions not installed (you kept yours); review and merge:
             /etc/ssh/sshd_config.dpkg-dist
 [WARNING] Archives still on trixie: deb-multimedia
 [WARNING] Left at versions newer than the new release's (built for the old one):
             libfoo1 2.0-1~bpo13+1 (available: 1.5-2)
-[INFO] Installed but in no configured archive (2); remove what you don't need:
+[INFO] In no configured archive (2); remove what you don't need:
          python3.13 libbar2
 [INFO] 2 packages are no longer needed: apt-get autoremove
-[INFO] 14 removed packages left their config files behind; review with: apt list '?config-files'
+[INFO] 14 removed packages left their config files behind; review with:
+[INFO]   apt list '?config-files'
 ```
 
 If the upgrade fails partway, the summary says so instead and tells you not to reboot until it's finished.
@@ -485,8 +491,9 @@ If the upgrade fails partway, the summary says so instead and tells you not to r
 apt-up records the upgrade (`/var/lib/apt-up/release-upgrade.pending`) before changing anything and deletes the record only when the full upgrade succeeds. Run `--dist-upgrade` again after an interruption, whether a package failed, the connection dropped, or you hit Ctrl-C, and it picks up where it left off. That works even after `base-files` has already moved `/etc/os-release` to the new release, which would otherwise look like there's nothing left to upgrade:
 
 ```
-[INFO] Release:  resuming trixie → forky (now reports: Debian GNU/Linux 14 (forky))
-[WARNING] dpkg left packages unconfigured; resuming runs dpkg --configure -a first.
+[INFO] Release:  resuming trixie → forky
+[INFO]           (/etc/os-release now reports: Debian GNU/Linux 14 (forky))
+[WARNING] dpkg left packages unconfigured; running dpkg --configure -a first.
 
 ==> Resume the upgrade trixie → forky? [y/N]
 ```
@@ -571,7 +578,7 @@ Nothing to do.
 ╔════════════════════════════════════════════════════════════════╗
 ║                  Updating kernel firmware...                   ║
 ╚════════════════════════════════════════════════════════════════╝
-[INFO] Kernel installed since the last firmware sync, pairing a firmware update with it.
+[INFO] New kernel since the last firmware sync; updating firmware to match.
 [INFO]   linux-image-6.17.8-x64v3-xanmod1 6.17.8-x64v3-xanmod1-0
 [INFO] Checking for firmware updates...
 From https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git
