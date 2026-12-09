@@ -10,7 +10,7 @@ Built with flexibility and extensibility in mind, it supports colored output, in
 
 - **System Updates:** Runs `aptitude full-upgrade` for packages.
 
-- **Release Upgrades:** `--dist-upgrade` checks the machine first (target release and upgrade path, disk space, packages the upgrade can't move, held packages, stray third-party sources, SSH without tmux), then upgrades the way the Debian release notes describe, on Debian, Ubuntu and Linux Mint. Interactive only, and resumable if interrupted. Normal runs never cross into a new release, even when a `stable` alias moves.
+- **Release Upgrades:** `--dist-upgrade` checks the machine first (target release and upgrade path, disk space, packages the upgrade can't move, held packages, stray third-party sources, SSH without tmux), then upgrades the way the Debian release notes describe, on Debian, Devuan, Ubuntu and Linux Mint. Interactive only, and resumable if interrupted. Normal runs never cross into a new release, even when a `stable` alias moves.
 
 - **Dry-Run Mode:** Preview all changes without modifying the system.
 
@@ -29,7 +29,7 @@ Built with flexibility and extensibility in mind, it supports colored output, in
 - **Logging:** Optional logs to `/var/log/apt-up.log`.
 
 ## Requirements
-- `Debian`-based system (e.g. Debian, Mint, Ubuntu, etc.)
+- `Debian`-based system (e.g. Debian, Devuan, Ubuntu, Mint, etc.)
 
 - `Bash` (launching it with `sh` re-runs it under bash automatically).
 
@@ -403,7 +403,7 @@ sudo apt-up --dist-upgrade
 
 It runs interactively only. A release upgrade can stop to ask about config files, services and removals, so `--dist-upgrade` refuses to run with `--no-interactive` (a `--dry-run` preview can still run unattended). It's also command-line only: `ENABLE_DIST_UPGRADE` in the config file is ignored.
 
-It follows the Debian release notes' procedure, using `apt-get` as they recommend for scripts, on Debian and on Ubuntu, Linux Mint and LMDE (see [Ubuntu and Linux Mint](#ubuntu-and-linux-mint)). Debian testing and sid don't have releases to upgrade between.
+It follows the Debian release notes' procedure, using `apt-get` as they recommend for scripts, on Debian and Devuan, and on Ubuntu, Linux Mint and LMDE (see [Ubuntu and Linux Mint](#ubuntu-and-linux-mint)). Rolling suites (Debian testing and sid, Devuan ceres) don't have releases to upgrade between.
 
 ### Before anything changes
 
@@ -503,6 +503,10 @@ Resuming runs `dpkg --configure -a` and `apt-get -f install`, then the upgrade s
 While an upgrade is unfinished, normal runs refuse to start. If your sources no longer point at the upgrade's target, `--dist-upgrade` asks you to point them back. If you've abandoned the upgrade and restored the old release yourself, delete the record.
 
 An upgrade started outside apt-up (plain `apt full-upgrade`) leaves no record. If `/etc/os-release` already reports the new release and dpkg or apt report problems, apt-up gives you the commands to finish the upgrade by hand instead of saying there's nothing to do.
+
+### Devuan
+
+Devuan is handled like Debian, with its own archive and codenames: one release at a time (Daedalus → Excalibur → Freia), and the preflight links Devuan's upgrade guide for the target release. Upgrading to Devuan 6 Excalibur or later also requires a merged `/usr`, so apt-up stops and asks you to install `usrmerge` first if `/bin` is still a directory.
 
 ### Ubuntu and Linux Mint
 

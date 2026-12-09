@@ -1415,7 +1415,7 @@ Kernel_Cleanup ()
 # plus Linux Mint's own codename on Mint and LMDE, whose releases move both.
 # Sets:
 #   RELEASE_ID, RELEASE_NAME  os-release ID and PRETTY_NAME
-#   RELEASE_ORIGIN            apt origin of the base archive (Debian, Ubuntu)
+#   RELEASE_ORIGIN            apt origin of the base archive (Debian, Devuan, Ubuntu)
 #   RELEASE_CODENAME          base codename (trixie, noble)
 #   RELEASE_BASE_VERSION      base version number (13, 24.04), when known
 #   RELEASE_DERIV_ORIGIN      apt origin of Mint's own archive (linuxmint)
@@ -1445,12 +1445,19 @@ Detect_Installed_Release ()
 	fi
 	# shellcheck disable=SC1091
 	mapfile -t f < <(. /etc/os-release && printf '%s\n' "${ID:-}" "${VERSION_ID:-}" "${VERSION_CODENAME:-}" \
-		"${UBUNTU_CODENAME:-}" "${DEBIAN_CODENAME:-}" "${PRETTY_NAME:-}")
+		"${UBUNTU_CODENAME:-}" "${DEBIAN_CODENAME:-}" "${PRETTY_NAME:-}" "${NAME:-}")
 	RELEASE_ID="${f[0]:-}"
 	if [ -n "${f[1]:-}" ]; then
 		RELEASE_STABLE=true
 	fi
-	if [ "$RELEASE_ID" = "debian" ]; then
+	# Devuan has its own archive (origin Devuan) and codenames. Some older
+	# installs report ID=debian, but keep Devuan's name.
+	if [ "$RELEASE_ID" = "devuan" ] || { [ "$RELEASE_ID" = "debian" ] && [[ "${f[6]:-}" == Devuan* ]]; }; then
+		RELEASE_ID="devuan"
+		RELEASE_ORIGIN="Devuan"
+		RELEASE_CODENAME="${f[2]:-}"
+		RELEASE_BASE_VERSION="${f[1]:-}"
+	elif [ "$RELEASE_ID" = "debian" ]; then
 		RELEASE_ORIGIN="Debian"
 		RELEASE_CODENAME="${f[2]:-}"
 		RELEASE_BASE_VERSION="${f[1]:-}"
@@ -1995,17 +2002,21 @@ Release_Path_Check ()
 		based=" ($RELEASE_NAME is built on $RELEASE_ORIGIN $from)"
 	fi
 	case "$RELEASE_ORIGIN" in
-		Debian)
+		Debian|Devuan)
 			from="${from%%[!0-9]*}"
 			to="${to%%[!0-9]*}"
 			if [ -z "$from" ] || [ -z "$to" ]; then
 				return 0
 			fi
 			if [ "$to" -lt "$from" ]; then
-				Preflight_Stop "apt targets Debian $to, older than the installed Debian $from$based; releases can't be downgraded."
+				Preflight_Stop "apt targets $RELEASE_ORIGIN $to, older than the installed $RELEASE_ORIGIN $from$based; releases can't be downgraded."
 			elif [ "$to" -gt "$((from + 1))" ]; then
-				Preflight_Stop "Debian upgrades one release at a time$based: $from → $((from + 1)) first, not straight to $to." \
-					"Point the Debian entries at the next release, upgrade, then repeat."
+				Preflight_Stop "$RELEASE_ORIGIN upgrades one release at a time$based: $from → $((from + 1)) first, not straight to $to." \
+					"Point the $RELEASE_ORIGIN entries at the next release, upgrade, then repeat."
+			elif [ "$RELEASE_ORIGIN" = "Devuan" ] && [ "$to" -ge 6 ] && [ ! -L /bin ]; then
+				# Devuan 6 Excalibur made a merged /usr compulsory.
+				Preflight_Stop "Devuan $to requires a merged /usr, and /bin here is still a directory." \
+					"Install usrmerge first (apt-get install usrmerge), then run --dist-upgrade again."
 			fi
 			;;
 		Ubuntu)
@@ -2205,6 +2216,8 @@ Release_Preflight ()
 	fi
 	if [ "$RELEASE_ID" = "debian" ]; then
 		cecho "$prefix Back up first, and read the release notes: https://www.debian.org/releases/$RELEASE_TARGET/releasenotes" cyan
+	elif [ "$RELEASE_ID" = "devuan" ]; then
+		cecho "$prefix Back up first, and read the upgrade guide: https://www.devuan.org/os/documentation/install-guides/$RELEASE_TARGET/upgrade-to-$RELEASE_TARGET" cyan
 	else
 		cecho "$prefix Back up first, and read the release notes for $(Release_Label "$RELEASE_TARGET_KEY")." cyan
 	fi
@@ -2436,8 +2449,10 @@ System_Update ()
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Showing available updates..."
 		UPGRADE_OUTPUT=$("$APTITUDEBIN" "${APT_UNATTENDED[@]}" -s full-upgrade 2>/dev/null) || Bypass_Handler
-		# aptitude's summary line: "N packages upgraded, N newly installed, N to remove..."
-		summary=$(printf '%s\n' "$UPGRADE_OUTPUT" | grep -E '^[0-9]+ package' || true)
+		# aptitude's summary line: "N packages upgraded, N newly installed, N to remove...".
+		# It prints one per plan when its resolver steps in; the last is the plan
+		# it would carry out.
+		summary=$(printf '%s\n' "$UPGRADE_OUTPUT" | grep -E '^[0-9]+ package' | tail -n 1 || true)
 		upgrade_count=$(sed -nE 's/^([0-9]+) packages? upgraded.*/\1/p' <<< "$summary")
 		install_count=$(sed -nE 's/.* ([0-9]+) newly installed.*/\1/p' <<< "$summary")
 		remove_count=$(sed -nE 's/.* ([0-9]+) to remove.*/\1/p' <<< "$summary")
