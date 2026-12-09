@@ -1380,18 +1380,24 @@ Kernel_Cleanup ()
 	fi
 	Plan_Kernel_Cleanup
 	CURRENT_STEP="removing unneeded kernels and headers"
-	cecho "$prefix Current running kernel: $CURRENT_KERNEL" cyan
 	if [ "${#KERNELS_TO_KEEP[@]}" -eq 0 ]; then
-		cecho "$prefix No packaged kernels found." cyan
+		cecho "$prefix No packaged kernels found (running $CURRENT_KERNEL)." cyan
 		return 0
 	fi
+
+	# Nothing to do: one line, naming what's installed and what's running.
+	if [ "${#PACKAGES_TO_REMOVE[@]}" -eq 0 ]; then
+		if [ "${#KERNELS_TO_KEEP[@]}" -eq 1 ] && [ "${KERNELS_TO_KEEP[0]}" = "$CURRENT_KERNEL" ]; then
+			cecho "$prefix No old kernels or headers to remove (only $CURRENT_KERNEL installed)." cyan
+		else
+			cecho "$prefix No old kernels or headers to remove (installed: ${KERNELS_TO_KEEP[*]}; running $CURRENT_KERNEL)." cyan
+		fi
+		return 0
+	fi
+
+	cecho "$prefix Current running kernel: $CURRENT_KERNEL" cyan
 	cecho "$prefix Latest installed kernel: $LATEST_KERNEL" cyan
 	cecho "$prefix Keeping: ${KERNELS_TO_KEEP[*]}" cyan
-
-	if [ "${#PACKAGES_TO_REMOVE[@]}" -eq 0 ]; then
-		cecho "$prefix No old kernels or headers to remove." boldcyan
-		return 0
-	fi
 
 	if [ "$DRY_RUN" = "true" ]; then
 		cecho "[DRY-RUN] Would remove these packages:" boldcyan
@@ -2828,7 +2834,8 @@ Firmware_Update_Section ()
 			fi
 			if [ -z "$reason" ]; then
 				Print_Header "Skipping firmware updates..."
-				cecho "[INFO] No kernel installed since the last firmware sync; firmware left as is (--update-firmware forces a sync)." cyan
+				cecho "[INFO] No kernel installed since the last firmware sync." cyan
+				cecho "[INFO] Use --update-firmware to sync anyway." cyan
 				return 0
 			fi
 			;;
