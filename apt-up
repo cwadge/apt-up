@@ -2440,7 +2440,7 @@ Dist_Upgrade_DryRun ()
 ## MAIN SECTIONS ##
 System_Update ()
 {
-	local summary upgrade_count install_count remove_count shown_lines preview
+	local summary upgrade_count install_count remove_count held_count shown_lines preview held_note=""
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Simulating system update..."
 		cecho "[DRY-RUN] Downloading latest package lists..." cyan
@@ -2469,12 +2469,22 @@ System_Update ()
 		upgrade_count=$(sed -nE 's/^([0-9]+) packages? upgraded.*/\1/p' <<< "$summary")
 		install_count=$(sed -nE 's/.* ([0-9]+) newly installed.*/\1/p' <<< "$summary")
 		remove_count=$(sed -nE 's/.* ([0-9]+) to remove.*/\1/p' <<< "$summary")
+		# "not upgraded": upgrades available but held back, by the resolver
+		# (a transition in progress) or by a hold or pin.
+		held_count=$(sed -nE 's/.* ([0-9]+) not upgraded.*/\1/p' <<< "$summary")
 		upgrade_count=${upgrade_count:-0}
 		install_count=${install_count:-0}
 		remove_count=${remove_count:-0}
-		if [ "$((upgrade_count + install_count + remove_count))" -gt 0 ]; then
-			cecho "[DRY-RUN] Packages that would be upgraded/installed:" cyan
-			# Strip download/disk size lines and the interactive confirmation prompt
+		held_count=${held_count:-0}
+		if [ "$held_count" -gt 0 ]; then
+			held_note=", $held_count held back"
+		fi
+		if [ "$((upgrade_count + install_count + remove_count + held_count))" -gt 0 ]; then
+			if [ "$((upgrade_count + install_count + remove_count))" -eq 0 ]; then
+				cecho "[DRY-RUN] Upgrades are available, but all would be held back:" cyan
+			else
+				cecho "[DRY-RUN] Packages that would be upgraded/installed:" cyan
+			fi
 			# Show the plan aptitude would carry out: when its resolver steps in, the
 			# first plan printed is one it rejected, so start at the last
 			# resolution. Progress chatter and size lines are dropped.
@@ -2491,7 +2501,11 @@ System_Update ()
 			if [ "$shown_lines" -gt 20 ]; then
 				cecho "[DRY-RUN] ... ($((shown_lines - 20)) more lines)" cyan
 			fi
-			cecho "[DRY-RUN] Summary: $upgrade_count to upgrade, $install_count to install, $remove_count to remove" cyan
+			if [ "$((upgrade_count + install_count + remove_count))" -eq 0 ]; then
+				cecho "[DRY-RUN] Summary: nothing would change; $held_count held back" cyan
+			else
+				cecho "[DRY-RUN] Summary: $upgrade_count to upgrade, $install_count to install, $remove_count to remove$held_note" cyan
+			fi
 		else
 			cecho "[DRY-RUN] System is already up to date" cyan
 		fi
