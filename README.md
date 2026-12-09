@@ -302,7 +302,6 @@ sudo apt-up --dry-run --no-dry-run-hooks
 ```
 
 ```
-[INFO] Running pre hooks
 [DRY-RUN] Would run hook: 00-example
 [DRY-RUN] Would run hook: 50-ge-proton
 ```
@@ -324,7 +323,6 @@ $ sudo apt-up --dry-run
 ╔════════════════════════════════════════════════════════════════╗
 ║                 Running pre-update scripts...                  ║
 ╚════════════════════════════════════════════════════════════════╝
-[INFO] Running pre hooks
 [INFO] Running hook: 00-example
 [DRY-RUN] 00-example: would perform pre-update actions
 ╔════════════════════════════════════════════════════════════════╗
@@ -379,13 +377,8 @@ The following packages will be upgraded:
 [DRY-RUN]   Remote:    38de2359e280
 [DRY-RUN] Would install it into /lib/firmware/updates and update initramfs for all kernels
 ╔════════════════════════════════════════════════════════════════╗
-║                      Dry-run complete...                       ║
-╚════════════════════════════════════════════════════════════════╝
-[DRY-RUN] Would sync buffers to disk
-╔════════════════════════════════════════════════════════════════╗
 ║                 Running post-update scripts...                 ║
 ╚════════════════════════════════════════════════════════════════╝
-[INFO] Running post hooks
 [INFO] Running hook: 50-ge-proton
 [DRY-RUN] Would update GE-Proton: GE-Proton10-29 → GE-Proton10-30
 ╔════════════════════════════════════════════════════════════════╗
@@ -533,10 +526,6 @@ Here's what it looks like in action: a new kernel arrives, the old one is cleane
 [INFO] Exporting: IGNORE_CC_MISMATCH=1
 [INFO] Exporting: GE_PROTON_TARGET=/home/gamer_account/.steam/steam/compatibilitytools.d
 ╔════════════════════════════════════════════════════════════════╗
-║                 Running pre-update scripts...                  ║
-╚════════════════════════════════════════════════════════════════╝
-[INFO] Running pre hooks
-╔════════════════════════════════════════════════════════════════╗
 ║                 Checking for updated files...                  ║
 ╚════════════════════════════════════════════════════════════════╝
 Hit http://deb.xanmod.org releases InRelease
@@ -599,7 +588,6 @@ update-initramfs: Generating /boot/initrd.img-6.17.7-x64v3-xanmod1
 ╔════════════════════════════════════════════════════════════════╗
 ║                 Running post-update scripts...                 ║
 ╚════════════════════════════════════════════════════════════════╝
-[INFO] Running post hooks
 [INFO] Running hook: 50-ge-proton
 Checking for GE-Proton updates...
 Using overridden Steam directory: /home/gamer_account/.steam/steam/compatibilitytools.d

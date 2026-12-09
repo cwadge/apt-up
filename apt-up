@@ -634,18 +634,27 @@ Reset_Config() {
 
 Apply_Resource_Limits() {
 	CURRENT_STEP="applying resource limits"
+	local what=""
 	if [ "$INTERACTIVE" = "false" ]; then
-		cecho "[INFO] Setting CPU priority (nice level: $NICE_LEVEL)" cyan
 		renice -n "$NICE_LEVEL" -p $$ >/dev/null 2>&1 || Warn_Handler
+		what="nice $NICE_LEVEL"
 		if [ "$USE_IONICE" = "true" ]; then
 			if command -v ionice >/dev/null 2>&1; then
-				cecho "[INFO] Setting I/O priority (class: $IONICE_CLASS, level: $IONICE_LEVEL)" cyan
 				ionice -c "$IONICE_CLASS" -n "$IONICE_LEVEL" -p $$ >/dev/null 2>&1 || Warn_Handler
+				what="$what, ionice class $IONICE_CLASS level $IONICE_LEVEL"
 			else
 				cecho "[WARNING] ionice command not found, skipping I/O priority adjustment" boldyellow
 			fi
 		fi
+		cecho "[INFO] Running at reduced priority ($what)" cyan
 	fi
+}
+
+# True when the hook directory holds anything Run_Hooks would run.
+Hooks_Present ()
+{
+	local dir="${HOOKS_DIR}/$1.d"
+	[ -d "$dir" ] && [ -n "$(find "$dir" -mindepth 1 -maxdepth 1 -type f -executable -print -quit 2>/dev/null)" ]
 }
 
 Run_Hooks() {
@@ -658,7 +667,11 @@ Run_Hooks() {
 		return 0
 	fi
 	CURRENT_STEP="running $hook_type hooks"
-	cecho "[INFO] Running $hook_type hooks" cyan
+	# pre and post get a section header from the caller; fail hooks run under
+	# the FATAL message, so name them.
+	if [ "$hook_type" = "fail" ]; then
+		cecho "[INFO] Running $hook_type hooks" cyan
+	fi
 
 	# Process substitution keeps the loop in the main shell, so Error_Handler
 	# runs once and actually stops the script.
@@ -757,8 +770,12 @@ Sanity_Check ()
 		Error_Handler
 	fi
 	if [ "$ENABLE_FLATPAK_UPDATE" = "true" ] && [ ! -x "$FLATPAKBIN" ]; then
-		cecho "[INFO] flatpak is not installed, skipping flatpak updates." cyan
+		# Nothing to update; only worth a word if Flatpak updates were asked for.
+		if [ "${CLI_SET[ENABLE_FLATPAK_UPDATE]:-}" = "true" ]; then
+			cecho "[INFO] flatpak is not installed, skipping flatpak updates." cyan
+		fi
 		ENABLE_FLATPAK_UPDATE=false
+		FLATPAK_MISSING=true
 	fi
 
 	if [ ! -x "$APTITUDEBIN" ]; then
@@ -2811,8 +2828,7 @@ Firmware_Update_Section ()
 			fi
 			if [ -z "$reason" ]; then
 				Print_Header "Skipping firmware updates..."
-				cecho "[INFO] No kernel installed since the last firmware sync, leaving firmware alone." cyan
-				cecho "[INFO] Use --update-firmware to update firmware unconditionally." cyan
+				cecho "[INFO] No kernel installed since the last firmware sync; firmware left as is (--update-firmware forces a sync)." cyan
 				return 0
 			fi
 			;;
@@ -2863,23 +2879,36 @@ Setup_Unattended
 Sanity_Check
 Apply_Resource_Limits
 
-# Only show the export section if there is something to export
-if [ -n "$EXPORT_VARS" ] || [ "$DRY_RUN" = "true" ] || [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
+# Everything is exported regardless; the section only lists what someone will
+# read. IS_* exist for hooks, so they're mentioned only when there are hooks.
+CURRENT_STEP="exporting global variables"
+HOOKS_ACTIVE=false
+if [ "$ENABLE_HOOKS" = "true" ] && { Hooks_Present pre || Hooks_Present post || Hooks_Present fail; }; then
+	HOOKS_ACTIVE=true
+fi
+EXPORTED=()
+# shellcheck disable=SC2086  # word splitting is the point here
+for CURRENT_EXPORT in ${EXPORT_VARS}; do
+	export "${CURRENT_EXPORT?}"
+	EXPORTED+=("$CURRENT_EXPORT")
+done
+if [ "$DRY_RUN" = "true" ]; then
+	export IS_DRY_RUN=true
+	if [ "$HOOKS_ACTIVE" = "true" ]; then
+		EXPORTED+=("IS_DRY_RUN=true (for hook scripts)")
+	fi
+fi
+if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
+	export IS_DIST_UPGRADE=true
+	if [ "$HOOKS_ACTIVE" = "true" ]; then
+		EXPORTED+=("IS_DIST_UPGRADE=true (for hook scripts)")
+	fi
+fi
+if [ "${#EXPORTED[@]}" -gt 0 ]; then
 	Print_Header "Exporting global variables..."
-	CURRENT_STEP="exporting global variables"
-	# shellcheck disable=SC2086  # word splitting is the point here
-	for CURRENT_EXPORT in ${EXPORT_VARS}; do
+	for CURRENT_EXPORT in "${EXPORTED[@]}"; do
 		cecho "[INFO] Exporting: ${CURRENT_EXPORT}" cyan
-		export "${CURRENT_EXPORT?}"
 	done
-	if [ "$DRY_RUN" = "true" ]; then
-		export IS_DRY_RUN=true
-		cecho "[INFO] Exporting: IS_DRY_RUN=true (for hook scripts)" cyan
-	fi
-	if [ "$ENABLE_DIST_UPGRADE" = "true" ]; then
-		export IS_DIST_UPGRADE=true
-		cecho "[INFO] Exporting: IS_DIST_UPGRADE=true (for hook scripts)" cyan
-	fi
 fi
 
 if [ "$DRY_RUN" = "true" ]; then
@@ -2888,12 +2917,15 @@ if [ "$DRY_RUN" = "true" ]; then
 	echo
 fi
 
-if [ "$ENABLE_HOOKS" = "true" ]; then
-	Print_Header "Running pre-update scripts..."
-	Run_Hooks "pre"
-else
-	Print_Header "Skipping pre-update scripts..."
-	cecho "[INFO] Running hook scripts disabled." cyan
+# Only a section when there are pre hooks to run (or skip).
+if Hooks_Present pre; then
+	if [ "$ENABLE_HOOKS" = "true" ]; then
+		Print_Header "Running pre-update scripts..."
+		Run_Hooks "pre"
+	else
+		Print_Header "Skipping pre-update scripts..."
+		cecho "[INFO] Running hook scripts disabled." cyan
+	fi
 fi
 
 if [ "$ENABLE_FIRMWARE_UPDATE" = "kernel" ]; then
@@ -2929,9 +2961,9 @@ if [ "$ENABLE_FLATPAK_UPDATE" = "true" ]; then
 		Print_Header "Orphaned Flatpak app data..."
 		Flatpak_Data_Cleanup
 	fi
-else
+elif [ "${FLATPAK_MISSING:-false}" != "true" ]; then
 	Print_Header "Skipping flatpak updates..."
-	cecho "[INFO] Flatpak updates disabled or flatpak not installed." cyan
+	cecho "[INFO] Flatpak updates disabled." cyan
 fi
 
 if [ "$ENABLE_CACHE_CLEAN" = "true" ]; then
@@ -2956,9 +2988,8 @@ fi
 Firmware_Section
 
 if [ "$DRY_RUN" = "true" ]; then
-	Print_Header "Dry-run complete..."
-	cecho "[DRY-RUN] Would sync buffers to disk" cyan
 	if [ "${#DRY_RUN_STOPS[@]}" -gt 0 ]; then
+		Print_Header "Dry-run complete..."
 		cecho "[DRY-RUN] A real run would have stopped:" boldyellow
 		for DRY_RUN_STOP in "${DRY_RUN_STOPS[@]}"; do
 			cecho "[DRY-RUN]   - $DRY_RUN_STOP" boldyellow
@@ -2974,12 +3005,15 @@ else
 	fi
 fi
 
-if [ "$ENABLE_HOOKS" = "true" ]; then
-	Print_Header "Running post-update scripts..."
-	Run_Hooks "post"
-else
-	Print_Header "Skipping post-update scripts..."
-	cecho "[INFO] Running hook scripts disabled." cyan
+# Only a section when there are post hooks to run (or skip).
+if Hooks_Present post; then
+	if [ "$ENABLE_HOOKS" = "true" ]; then
+		Print_Header "Running post-update scripts..."
+		Run_Hooks "post"
+	else
+		Print_Header "Skipping post-update scripts..."
+		cecho "[INFO] Running hook scripts disabled." cyan
+	fi
 fi
 
 Release_Upgrade_Summary
