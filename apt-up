@@ -1422,9 +1422,10 @@ Kernel_Cleanup ()
 #   RELEASE_DERIV_CODENAME    Mint's codename (zara)
 #   RELEASE_DERIV_VERSION     Mint's version (22.2); its major number is the series
 #   RELEASE_KEY               "trixie", or "zara/noble" on Mint
-#   RELEASE_STABLE            false on Debian testing/sid: they ship no
-#                             VERSION_ID, and report the testing codename while
-#                             apt says sid
+#   RELEASE_STABLE            false on rolling suites: Debian testing/sid ship
+#                             no VERSION_ID (and report the testing codename
+#                             while apt says sid); Devuan testing/ceres report a
+#                             VERSION_ID but both codenames ("freia ceres")
 # Returns 1 when the release can't be identified.
 Detect_Installed_Release ()
 {
@@ -1486,6 +1487,18 @@ Detect_Installed_Release ()
 		RELEASE_DERIV_VERSION="${f[1]:-}"
 	fi
 	RELEASE_NAME="${f[5]:-$RELEASE_ID $RELEASE_CODENAME}"
+	# Rolling suites can report two names at once, e.g. Devuan unstable's
+	# "freia ceres" (testing and unstable). That's never a stable release; apt
+	# knows it by the last name.
+	case "$RELEASE_CODENAME" in
+		*[[:space:]/]*)
+			RELEASE_STABLE=false
+			RELEASE_CODENAME="${RELEASE_CODENAME##*[[:space:]/]}"
+			;;
+	esac
+	case "$RELEASE_CODENAME" in
+		ceres|sid) RELEASE_STABLE=false ;;
+	esac
 	if [ -z "$RELEASE_CODENAME" ]; then
 		return 1
 	fi
