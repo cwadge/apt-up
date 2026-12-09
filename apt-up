@@ -2483,7 +2483,7 @@ System_Update ()
 				/^The following actions will resolve these dependencies/ { start = NR }
 				END {
 					for (i = (start ? start : 1); i <= NR; i++)
-						if (line[i] !~ /^(Need to get|After this|Do you want|Accept this solution|Reading |Building |Initializing |Writing |[[:space:]]*$)/)
+						if (line[i] !~ /^(Need to get|After this|Do you want|Accept this solution|Would download|Reading |Building |Initializing |Writing |[[:space:]]*$)/)
 							print line[i]
 				}')
 			printf '%s\n' "$preview" | head -n 20
